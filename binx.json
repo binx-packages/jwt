@@ -2,7 +2,7 @@
   "name": "jwt",
   "license": "Apache-2.0",
   "dependencies": {
-    "jsonvalue": "github.com/binx-packages/jsonvalue@main",
-    "x509": "github.com/binx-packages/x509@main"
+    "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
+    "x509": "github.com/binx-packages/x509@0.1.0"
   }
 }

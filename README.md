@@ -1,13 +1,14 @@
 # jwt
 
-JSON Web Tokens for [BinX](https://binx-lang.org): make them when people sign in, check them at each request, and check the ones of Google, Auth0, Cognito and other sign-in services. Signed messages (JWS) and encrypted ones (JWE) too.
+JSON Web Tokens for [BinX](https://binx-lang.org): make them when people sign in, and check them at each request. Signed messages (JWS) and encrypted ones (JWE) too.
 
 ```sh
 binx add github.com/binx-packages/jwt
-binx allow jwt
 ```
 
-`binx allow` lets the package use the network. It only does that for [keys from an address](#keys-of-another-server).
+It needs no permission: it reaches no network, no files and no environment variables, and `binx check --permissions` shows it. It holds your secret keys, so that matters.
+
+**For the tokens of Google, Auth0, Keycloak, Cognito and other sign-in services**, use [jwks](https://github.com/binx-packages/jwks). It fetches their keys, and checks the tokens with this package.
 
 ```binx
 type Session {
@@ -28,7 +29,7 @@ Protect routes in three lines:
 
 ```binx
 let auth = jwt.guard(key).issuer("https://shop.example").audience("shop")
-let orders = http.routes().get("/orders", list_orders).around(auth.protect)
+let orders = http.routes().get("/orders", list_orders).before(fn(req) => auth.required(req.header("Authorization")))
 http.routes().group("", orders).serve(8080)
 ```
 
@@ -41,7 +42,7 @@ http.routes().group("", orders).serve(8080)
 - [When a token is refused](#when-a-token-is-refused)
 - [Keys](#keys)
 - [Keys that change](#keys-that-change)
-- [Keys of another server](#keys-of-another-server)
+- [Keys from somewhere else](#keys-from-somewhere-else)
 - [Encrypted tokens](#encrypted-tokens)
 - [Other signed messages (JWS)](#other-signed-messages-jws)
 - [Other encrypted messages (JWE)](#other-encrypted-messages-jwe)
@@ -161,41 +162,45 @@ let session: Session = t.read()
 
 ## Web requests
 
-`protect` goes around routes. It reads `Authorization: Bearer ...`, checks the token, and keeps it for the route:
+Give a guard the `Authorization` header. In a route:
 
 ```binx
 fn list_orders(req: http.Request) -> http.Response! {
-  let session: Session = jwt.user(req)
+  let session: Session = auth().user(req.header("Authorization"))
   http.text("the orders of {session.user}")
 }
 ```
 
-`jwt.token_of(req)` gives the whole token.
+Here `auth()` is a function of yours that gives the guard. `examples/shop.bx` keeps the guard in a type with its routes instead.
 
-`required` is for `before`. It lets a request in or not, and keeps nothing:
+`required` is for a filter, which lets a request in or not:
 
 ```binx
-let app = http.routes().get("/prices", prices).before(auth.required)
+let app = http.routes().get("/prices", prices).before(fn(req) => auth.required(req.header("Authorization")))
 ```
+
+A token can come from anywhere. For a cookie: `auth.user(req.cookie("session").text())`. Keep the cookie `SameSite`, as BinX's cookies are by themselves. Don't take tokens from the address: addresses end up in logs.
 
 | Function | What it does |
 |---|---|
-| `from_cookie(name)` | Takes the token from this cookie. Keep the cookie `SameSite`, as BinX's cookies are by themselves |
-| `from_header(name)` | Takes it from this header, whole |
-| `from_query(name)` | Takes it from the address. Addresses end up in logs: only for what can't send a header |
-| `realm(name)` | The name of the protected part, for `WWW-Authenticate` |
-| `log(fn(error))` | Is told why each request was refused |
-| `user(req)`, `verify_request(req)` | Check a request inside one route, without `protect` |
+| `user(sent)` | Checks what was sent, and gives the claims as your type |
+| `visitor(sent)` | The same, and gives the whole token |
+| `required(sent)` | The same, and gives nothing |
+| `log(fn(error))` | A rule of the guard: this function is told why each one was refused |
+| `challenge(sent)` | What the `WWW-Authenticate` header of a 401 says |
+| `realm(name)` | The name of the protected part, for `challenge` |
+
+`sent` is `Bearer` and a token, or a token by itself. `none` is a visitor without one.
 
 What a visitor gets:
 
 | Answer | When |
 |---|---|
-| 401 `sign in first` | No token, or one that isn't good. `protect` adds `WWW-Authenticate` |
+| 401 `sign in first` | No token, or one that isn't good |
 | 403 `you may not do this` | A good token without the scope |
-| 503 `try again later` | The keys of the other server can't be had |
+| 503 `try again later` | The keys can't be had |
 
-`examples/shop.bx` is a whole program with a sign-in and a protected route.
+The [jwks](https://github.com/binx-packages/jwks) package has a filter that also keeps the token for the route and writes `WWW-Authenticate`: `.around(auth.protect)`. It works with your own keys too, and needs the network permission.
 
 ## When a token is refused
 
@@ -230,7 +235,7 @@ It printed `expired: jwt: the token expired 3600 seconds ago`.
 
 A key or a setting that can't be used is `Invalid`, with `key` or `settings`. Keys that can't be fetched are `Unavailable`, with `keys`.
 
-These messages say too much for a visitor. `protect`, `required`, `user` and `verify_request` give the plain ones above, and send these to `log`.
+These messages say too much for a visitor. `user`, `visitor` and `required` give the plain ones above, and send these to `log`.
 
 ## Keys
 
@@ -273,65 +278,27 @@ let token = jwt.sign(session, set.first())
 
 The token says which key signed it (`kid`), and the guard takes that one. A token without a name is tried with every key of its algorithm.
 
-Others need your public keys. `publish` answers with them, for `/.well-known/jwks.json`:
+Others need your public keys to check your tokens. `set.jwks()` has them as text, without the private halves. This route gives them:
 
 ```binx
-http.routes().get("/.well-known/jwks.json", set.cached_for(600).publish)
+fn public_keys(_req: http.Request) -> http.Response! {
+  http.Response(200, "application/json", key_set().jwks()?, [])
+}
 ```
 
-`set.jwks()` is the same as text, without the private halves. `jwt.jwks(text)` reads one. Keys that can't be used are left out, and `set.skipped` says why. A set can't have two keys of one name, or secrets next to public keys.
+`jwt.jwks(text)` reads such a set. Keys that can't be used are left out, and `set.skipped` says why. A set can't have two keys of one name, or secrets next to public keys.
 
-## Keys of another server
+For a set of somebody else, `jwt.jwks_with(text, jwt.SetRules(...))` has three settings: `max_keys` (1000), `algorithms` (the ones to take, all unless you say otherwise) and `rsa` (the algorithm of an RSA key that doesn't say its own, `""` to leave it out).
 
-"Sign in with Google" gives you a token that Google signed. `discover` finds Google's keys from its name:
+## Keys from somewhere else
 
-```binx
-let auth = jwt.discover("https://accounts.google.com").audience("your-client-id")
-let person: Person = auth.read(token)
+For Google, Auth0, Keycloak and every address with a JWK Set, there is [jwks](https://github.com/binx-packages/jwks):
+
+```
+let auth = jwks.discover("https://accounts.google.com").audience("your-client-id")
 ```
 
-It works for every service with OpenID Connect: Auth0, Cognito, Okta, Microsoft, Keycloak. Write the issuer letter for letter, as in its tokens.
-
-When you know the address of the keys, `remote` takes them from there:
-
-```binx
-let keys = jwt.remote("https://www.googleapis.com/oauth2/v3/certs")
-let auth = jwt.guard(keys).issuer("https://accounts.google.com").audience("your-client-id")
-```
-
-Make it once, when the program starts. One process keeps the keys for the whole program:
-
-- They're fetched at the first token. `auth.ready()` fetches them now, so a wrong address stops the program when it starts.
-- They're kept as long as the server says, and fetched again in the background. No visitor waits for that.
-- A token with an unknown `kid` makes them be fetched again, but at most every 30 seconds. Made-up names can't make you flood the other server.
-- When the server is down, the kept keys are used for one more day.
-- Many requests at once make one fetch.
-- `remote.close()` ends the process.
-
-`remote_with(url, settings)` and `discover_with(issuer, settings)` take a `Fetch`:
-
-```binx
-let keys = jwt.remote_with("https://shop.example/keys", jwt.Fetch(timeout_ms: 3000, rsa: "PS256"))
-```
-
-| Setting | Default | What it is |
-|---|---|---|
-| `timeout_ms` | 10000 | The whole fetch ends in this time |
-| `max_size` | 524288 | The largest answer, in bytes |
-| `max_keys` | 100 | The most keys in it |
-| `keep_seconds` | 3600 | How long keys are kept when the server doesn't say (`Cache-Control: max-age`) |
-| `least_seconds`, `most_seconds` | 300, 86400 | The limits of what the server may say |
-| `stale_seconds` | 86400 | How much longer they're used while the server is down |
-| `wait_seconds` | 30 | The least time between two fetches |
-| `retry_seconds` | 5 | The same, after one that failed |
-| `max_waiting` | 10000 | The most requests that wait for a fetch |
-| `redirects` | 3 | How many are followed |
-| `algorithms` | all but HMAC | The algorithms to take |
-| `rsa` | `"RS256"` | The algorithm of an RSA key that doesn't say its own |
-| `ca_file` | `""` | A file with your own certificate authority |
-| `allow_http` | `false` | `http://` is refused, except for this computer |
-
-For keys that come from somewhere else, a database for example, write a type that implements `jwt.Keys`:
+For any other place, a database or Vault, write a type that implements `jwt.Keys`. A guard takes it like a key:
 
 ```binx
 type FromDatabase implements jwt.Keys {
@@ -342,6 +309,13 @@ type FromDatabase implements jwt.Keys {
 ```
 
 A key it gives for another algorithm than the token's is never used. In this example the token's header chooses `alg`, and `jwt.key` refuses a key that isn't for it. Keep `HS256` secrets and public keys in different places.
+
+| Function | What it does |
+|---|---|
+| `matching(alg, kid)` | The keys that may have signed a token with this header. `kid` is `""` when the token has none. An empty list when there's no such key, `Unavailable` when it can't be known now |
+| `ready()` | Gets the keys now, for `auth.ready()` when the program starts. You can leave it out |
+
+To sign with a key that never leaves AWS KMS or Vault, see `signed_by` in [Keys](#keys).
 
 ## Encrypted tokens
 
@@ -416,9 +390,9 @@ let message = jwt.decrypt(text, [lock])
 | A token for somebody else refused when you gave no name | yes | no | no | yes |
 | Your own claims type | yes | yes | yes | yes |
 | JWK and JWK Sets | yes | no | yes | yes |
-| Keys from an address, kept and refreshed | yes | with keyfunc | no | no |
-| OpenID Connect discovery | yes | no | no | no |
-| Filter for web routes | yes | reads the token of a request | no | no |
+| Keys from an address, kept and refreshed | with jwks | with keyfunc | no | no |
+| OpenID Connect discovery | with jwks | no | no | no |
+| Token of a web request | from its header, with a plain 401 | from the request | no | no |
 | Keys that sign elsewhere (KMS) | yes | your own method | yes | your own crypto provider |
 | JWS in JSON, several signatures, detached | yes | no | yes | JSON with one signature |
 | JWE | AES-256-GCM only | no | yes, every algorithm | no |
@@ -466,12 +440,11 @@ And to know:
 
 ## Tests
 
-`./test.sh` runs 77 tests, and every line of the package runs (100%).
+`./test.sh` runs 64 tests, and every line of the package runs (100%).
 
 - The examples of RFC 7515, 7517, 7520, 7638, 7797 and 8037. The token of RFC 7519 is the first one of RFC 7515. The examples of RFC 7516 and 7518 use encryption that `std/crypto` doesn't have.
 - Project Wycheproof: 401 tests for signatures, with the private key and with the public one when there is one, 26 for keys and 9 for encryption (2 of those use only AES-GCM and are read, the others are refused). Seven answers for signatures differ from the file, and `vectors_test.bx` says why for each. Mostly the file has a mistake, or this package is stricter.
 - `interop/run.sh`: tokens and messages exchanged both ways with golang-jwt and go-jose. The last run read 9,000 texts from Go, and Go read 18,928 from BinX. On 1,000 tokens with random claims, both accepted and refused the same ones.
-- Keys from a server in the test: a new key, a slow server, one that's down, redirects, wrong answers.
 - 6,000 spoiled tokens, messages and key sets, random bytes as keys, and JSON nested 100,000 deep.
 
 ## License

@@ -5,7 +5,6 @@
 
 import base64
 import crypto
-import http
 import json
 import jwt
 import x509
@@ -308,9 +307,6 @@ fn test_a_set_of_keys() -> ! {
   let published = set.jwks()
   assert(not published.contains("\"d\""))
   assert_eq(jwt.jwks(published).list.len(), 3)
-  let answer = set.cached_for(600).publish(http.incoming("GET", "/.well-known/jwks.json"))
-  assert_eq(answer.header_of("Cache-Control") ?? "", "public, max-age=600")
-  assert_eq(answer.body, published)
 }
 
 private fn why_set(s: jwt.KeySet!) -> String {
@@ -331,6 +327,16 @@ fn test_sets_that_are_refused() -> ! {
   assert(why_set(jwt.jwks("\{\"keys\":[\{\"kty\":\"DSA\"\}]\}")).contains("keys of the kind \"DSA\""))
   assert(why_set(jwt.jwks("\{\"keys\":[{public.jwk()?},{public.jwk()?}]\}")).contains("two keys are called"))
   assert(why_set(jwt.jwks("\{\"keys\":[1{",1".repeat(1000)}]\}")).contains("more than 1000"))
+
+  // Only what the rules take.
+  let two = "\{\"keys\":[{public.jwk()?},{jwt.generate("RS256").jwk().replace("\"alg\":\"RS256\",", "")}]\}"
+  let taken = jwt.jwks_with(two, jwt.SetRules(algorithms: ["PS256"], rsa: "PS256"))
+  assert_eq(taken.first().algorithm, "PS256")
+  assert_eq(taken.skipped, ["jwt: the key is for ES256, which isn't one of PS256"])
+  assert(why_set(jwt.jwks_with(two, jwt.SetRules(algorithms: ["EdDSA"]))).contains("which isn't one of EdDSA"))
+  let shared = "\{\"keys\":[{secret.private_jwk()?}]\}"
+  assert(why_set(jwt.jwks_with(shared, jwt.SetRules(algorithms: jwt.PUBLIC_ALGORITHMS))).contains("the key is for HS256"))
+  assert(why_set(jwt.jwks_with(two, jwt.SetRules(max_keys: 1))).contains("2 keys, more than 1"))
   match jwt.keys([secret]).jwks() {
     ok(_) -> assert(false)
     err(e) -> assert(e.message.contains("shared secret"))

@@ -17,12 +17,10 @@ type Session {
 
 type Shop {
   key: jwt.Key
+  auth: jwt.Guard
 
   fn routes(self) -> http.Routes {
-    // Protected in three lines: the rules, the routes, and the filter.
-    let auth = jwt.guard(self.key).issuer("https://shop.example").audience("shop").log(note)
-    let orders = http.routes().get("/orders", list_orders).around(auth.protect)
-    http.routes().post("/sign-in", self.sign_in).group("", orders)
+    http.routes().post("/sign-in", self.sign_in).get("/orders", self.list_orders)
   }
 
   // Who it is was checked before this, with a password or a passkey.
@@ -30,11 +28,12 @@ type Shop {
     let session = Session(user: 42, city: "Laval")
     http.text(jwt.claims(session).issuer("https://shop.example").audience("shop").expires_in(900).sign(self.key)?)
   }
-}
 
-fn list_orders(req: http.Request) -> http.Response! {
-  let session: Session = jwt.user(req)
-  http.text("the orders of {session.user}, from {session.city}")
+  // Without a good token, the first line answers with a 401.
+  fn list_orders(self, req: http.Request) -> http.Response! {
+    let session: Session = self.auth.user(req.header("Authorization"))
+    http.text("the orders of {session.user}, from {session.city}")
+  }
 }
 
 // The program's log says why; the visitor only gets a 401.
@@ -49,7 +48,9 @@ fn show(app: http.Routes, token: String) {
 
 fn main() -> ! {
   // A real shop keeps its key: jwt.hs256(env.get("JWT_SECRET") ?? "")
-  let app = Shop(jwt.generate("HS256")?).routes()
+  let key = jwt.generate("HS256")
+  let auth = jwt.guard(key).issuer("https://shop.example").audience("shop").log(note)
+  let app = Shop(key, auth).routes()
   if os.args().contains("serve") {
     app.serve(8080)?
     return

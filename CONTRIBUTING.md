@@ -8,7 +8,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 ## Pull requests
 
-Every change comes with a test, and `./test.sh` passes: it runs the tests, the vectors of the RFCs and of Project Wycheproof among them, and requires every line of the package to run. A change that makes a check less strict says why in the pull request. A change to how tokens are read or written comes with a run of `interop/run.sh`, which exchanges tokens with two Go packages. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with the numbers of `bench/run.sh` before and after.
+Every change comes with a test, and `./test.sh` passes: it runs the tests, the vectors of the RFCs and of Project Wycheproof among them, and requires every line of the package to run. The package reaches nothing outside the program (`binx check --permissions jwt.bx`), and stays that way: what needs the network goes in the [jwks](https://github.com/binx-packages/jwks) package. A change that makes a check less strict says why in the pull request. A change to how tokens are read or written comes with a run of `interop/run.sh`, which exchanges tokens with two Go packages. Format with `binx fmt`, and say what changed in the README. A change that touches speed comes with the numbers of `bench/run.sh` before and after.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 
