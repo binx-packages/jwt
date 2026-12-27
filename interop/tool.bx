@@ -1,0 +1,137 @@
+/*
+  The BinX side of run.sh: reads what Go wrote in a folder (keys.json and
+  go.jsonl), and writes its own tokens for Go to read (binx.jsonl).
+*/
+
+import base64
+import fs
+import json
+import jsonvalue
+import jwt
+import os
+import time
+
+type Pair {
+  alg: String
+  private: String
+  public: String
+  jwk: String
+}
+
+type Line {
+  kind: String
+  alg: String
+  data: String
+  text: String
+  taken: Bool = true
+}
+
+fn wrong(l: Line, why: String) -> ! {
+  error("not the same: {l.kind} {l.alg} {why}\n{l.data}\n{l.text}")
+}
+
+fn unpack(text: String) -> Bytes {
+  base64.url_decode(text) ?? "".to_bytes()
+}
+
+fn keys_of(pairs: List[Pair]) -> Map[String, jwt.Key]! {
+  var out: Map[String, jwt.Key] = {}
+  for p in pairs {
+    if p.public == "" and p.alg.starts_with("HS") {
+      out[p.alg] = jwt.secret(p.alg, unpack(p.private))
+    } else if p.public != "" and p.alg != "RSA-OAEP" {
+      out[p.alg] = jwt.key(p.alg, p.private)
+    }
+  }
+  out
+}
+
+fn main() -> ! {
+  let folder = os.args()[0]
+  let read: List[Pair]? = json.decode(fs.read("{folder}/keys.json")?)
+  let pairs = read ?? []
+  let keys = keys_of(pairs)
+
+  // The public half checks what Go signed, from PEM and from the JWK in
+  // turns.
+  var public: Map[String, List[jwt.Key]] = {}
+  var locks: Map[String, jwt.Lock] = {}
+  for p in pairs {
+    match p.alg {
+      "dir" -> locks["dir"] = jwt.lock_jwk(p.jwk)
+      "A256GCMKW" -> locks["A256GCMKW"] = jwt.a256gcmkw(unpack(p.private))
+      "RSA-OAEP" -> locks["RSA-OAEP"] = jwt.rsa_oaep(p.public)
+      _ -> {
+        let from_jwk = jwt.key(p.alg, p.jwk)
+        public[p.alg] = if p.public == "" { [from_jwk] } else { [jwt.key(p.alg, p.public)?, from_jwk.public()] }
+      }
+    }
+  }
+
+  let when = time.from_unix(1_800_000_000)
+  var counts: Map[String, Int] = {}
+  var refused = 0
+  var out: List[String] = []
+  for text in fs.read("{folder}/go.jsonl").trim().split("\n") {
+    let decoded: Line? = json.decode(text)
+    let l = decoded ?? Line("", "", "", "")
+    let n = counts[l.kind] ?? 0
+    counts[l.kind] = n + 1
+
+    if l.kind == "jwe" {
+      match locks[l.alg] {
+        some(lock) -> {
+          if jwt.decrypt(l.text, [lock]).payload != unpack(l.data) {
+            wrong(l, "another payload")
+          }
+          let mine = jwt.payload(unpack(l.data))
+          out.push(json.encode(Line("jwe", l.alg, l.data, mine.encrypt(lock)?)))
+          out.push(json.encode(Line("jwe", l.alg, l.data, mine.beside("beside".to_bytes()).encrypt_json([lock])?)))
+        }
+        none -> wrong(l, "no lock")
+      }
+      match locks["RSA-OAEP"] {
+        some(lock) -> out.push(json.encode(Line("jwe", "RSA-OAEP", l.data, jwt.payload(unpack(l.data)).encrypt(lock)?)))
+        none -> wrong(l, "no lock")
+      }
+      continue
+    }
+
+    let choices = public[l.alg] ?? []
+    let key = choices[n % choices.len()]
+    let own = keys[l.alg] ?? key
+    match l.kind {
+      "token" -> {
+        let t = jwt.guard(key).at(when).verify(l.text)
+        if not jsonvalue.parse(t.payload).equals(jsonvalue.parse(l.data)?) {
+          wrong(l, "other claims")
+        }
+        let c = jwt.claims_json(t.payload).at(when)
+        out.push(json.encode(Line("token", l.alg, c.json()?, c.sign(own)?)))
+      }
+      "verdict" -> {
+        let auth = jwt.guard(key).issuer("shop").audience("montreal").at(when)
+        let why = match auth.verify(l.text) {
+          ok(_) -> "taken"
+          err(e) -> e.message
+        }
+        if (why == "taken") != l.taken {
+          wrong(l, "Go says {l.taken}, BinX: {why}")
+        }
+        if not l.taken {
+          refused += 1
+        }
+      }
+      _ -> {
+        if jwt.open(l.text, key).payload != unpack(l.data) {
+          wrong(l, "another payload")
+        }
+        let mine = jwt.payload(unpack(l.data))
+        out.push(json.encode(Line("jws", l.alg, l.data, mine.sign(own)?)))
+        out.push(json.encode(Line("jws-json", l.alg, l.data, mine.sign_json([own, jwt.generate("ES256")?])?)))
+      }
+    }
+  }
+  fs.write("{folder}/binx.jsonl", out.join("\n") + "\n")
+  print("BinX read what Go wrote: {json.encode(counts)}, and refused the same {refused}")
+}

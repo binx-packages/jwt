@@ -1,0 +1,11 @@
+{
+  "name": "jwt_bench",
+  "dependencies": {
+    "jwt": ".."
+  },
+  "permissions": {
+    "jwt": [
+      "network"
+    ]
+  }
+}

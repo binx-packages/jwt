@@ -1,0 +1,9 @@
+[package]
+name = "jwtbench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }

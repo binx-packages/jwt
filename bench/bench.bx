@@ -1,0 +1,57 @@
+/*
+  Microseconds to make and to check one token: see run.sh. The same work as
+  go/main.go and rust/src/main.rs.
+*/
+
+import jwt
+import time
+
+type Session {
+  user: Int
+  name: String
+  city: String
+  roles: List[String]
+}
+
+// Microseconds per call of `work`, over about a quarter of a second.
+fn timed(name: String, work: fn(Int) -> Int!) -> ! {
+  var n = 1
+  while true {
+    let start = time.now()
+    work(n)?
+    let ns = start.since().ns
+    if ns > 250_000_000 {
+      print("{name} {(ns.to_float() / n.to_float() / 1000.0).fixed(2)}")
+      return
+    }
+    n = n * 2
+  }
+}
+
+fn main() -> ! {
+  let session = Session(42, "Ana Tremblay", "Montreal", ["clerk", "admin"])
+  for alg in ["HS256", "RS256", "ES256", "EdDSA"] {
+    let key = jwt.generate(alg).named("2027")
+    let auth = jwt.guard(if key.is_secret() { key } else { key.public()? }).issuer("https://shop.example").audience("shop")
+    let sign = fn() -> String! {
+      jwt.claims(session).issuer("https://shop.example").audience("shop").expires_in(900).sign(key)
+    }
+    let token = sign()
+
+    timed("{alg}-sign", fn(n: Int) -> Int! {
+      var sum = 0
+      for _i in 0..n {
+        sum += sign()?.len()
+      }
+      sum
+    })
+    timed("{alg}-check", fn(n: Int) -> Int! {
+      var sum = 0
+      for _i in 0..n {
+        let s: Session = auth.read(token)
+        sum += s.user
+      }
+      sum
+    })
+  }
+}
