@@ -1,0 +1,300 @@
+/*
+  Signed messages (JWS) and encrypted ones (JWE): compact and JSON, with
+  several signatures and several readers, and what must be refused.
+*/
+
+import base64
+import crypto
+import jsonvalue
+import jwt
+
+private fn body() -> Bytes {
+  "\{\"order\":7\}".to_bytes()
+}
+
+private fn why(o: jwt.Opened!) -> String {
+  match o {
+    ok(_) -> "opened"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+private fn refused(text: String!, part: String) {
+  match text {
+    ok(_) -> assert_eq("made", part)
+    err(e) -> if not e.message.contains(part) {
+      assert_eq(e.message, part)
+    }
+  }
+}
+
+private fn b64(text: String) -> String {
+  base64.url_encode(text.to_bytes())
+}
+
+// ================================================================ signed
+
+fn test_compact() -> ! {
+  let key = jwt.generate("ES256").named("k1")
+  let text = jwt.payload(body()).typ("order").cty("json").header("url", "https://shop.example").header("n", 5).sign(key)
+  let o = jwt.open(text, key)
+  assert_eq(o.payload, body())
+  assert_eq(o.kind, "order")
+  assert_eq(o.key_id, "k1")
+  assert_eq(o.header.encode(), "\{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"order\",\"cty\":\"json\",\"url\":\"https://shop.example\",\"n\":5\}")
+  assert_eq(why(jwt.open(text, jwt.generate("ES256"))), "signature")
+  assert_eq(why(jwt.open(text, jwt.generate("ES384"))), "key")
+  assert_eq(why(jwt.open_with(text, key, jwt.Rules(max_size: 10))), "too_large")
+  assert_eq(why(jwt.open("a.b", key)), "malformed")
+  refused(jwt.payload(body()).header("kid", "x").sign(key), "is written by this package")
+}
+
+fn test_detached_and_unencoded() -> ! {
+  let key = jwt.generate("EdDSA")
+  let text = jwt.payload(body()).detached().sign(key)
+  assert_eq(text.split(".")[1], "")
+  assert_eq(jwt.open_detached(text, body(), key).payload, body())
+  assert_eq(why(jwt.open_detached(text, "other".to_bytes(), key)), "signature")
+  assert_eq(why(jwt.open(text, key)), "signature")
+  assert_eq(why(jwt.open_detached(jwt.payload(body()).sign(key)?, body(), key)), "malformed")
+
+  let raw = jwt.payload(body()).unencoded().detached().sign(key)
+  assert_eq(jwt.open_detached(raw, body(), key).payload, body())
+  refused(jwt.payload(body()).unencoded().sign(key), "needs detached()")
+
+  // In JSON the payload can be there as it is, when it's text.
+  let shown = jwt.payload(body()).unencoded().sign_json([key])
+  assert(shown.contains("\"payload\":\"\{\\\"order\\\":7\}\""))
+  assert_eq(jwt.open(shown, key).payload, body())
+  refused(jwt.payload(Bytes.from_list([255]) ?? body()).unencoded().sign_json([key]), "must be UTF-8 text")
+  let aside = jwt.payload(body()).detached().sign_json([key])
+  assert(not aside.contains("payload"))
+  assert_eq(jwt.open_detached(aside, body(), key).payload, body())
+}
+
+fn test_the_key_inside() -> ! {
+  // As ACME asks for: the reader takes the key from the header itself.
+  let key = jwt.generate("ES256")
+  let text = jwt.payload(body()).header("nonce", "n1").embed_key().sign_json([key])
+  let o = jwt.open(text, key)
+  assert_eq(o.key_id, "")
+  let inside = jwt.jwk((o.header.get("jwk") ?? jsonvalue.int(0)).encode())
+  assert_eq(inside.thumbprint(), key.thumbprint())
+}
+
+fn test_several_signatures() -> ! {
+  let a = jwt.generate("ES256")
+  let b = jwt.generate("RS256")
+  let c = jwt.generate("EdDSA")
+  let text = jwt.payload(body()).sign_json([a, b, c])
+  assert_eq(jwt.open(text, a).fitting, [0])
+  assert_eq(jwt.open(text, jwt.keys([c, b])?).fitting, [1, 2])
+  assert_eq(jwt.open(text, jwt.keys([c, b])?).algorithm, "RS256")
+  assert_eq(why(jwt.open(text, jwt.generate("PS256"))), "signature")
+  assert_eq(why(jwt.open_with(text, a, jwt.Rules(max_signatures: 2))), "malformed")
+  refused(jwt.payload(body()).sign_json([]), "no key to sign with")
+
+  // One signature of the payload as it is, one of it in base64url: the
+  // same text would be two different payloads.
+  let encoded = jsonvalue.parse(jwt.payload("AAAA".to_bytes()).unencoded().sign_json([a])?)
+  let plain = jsonvalue.parse(jwt.payload(Bytes.from_list([0, 0, 0]) ?? body()).sign_json([c])?)
+  let mixed = jsonvalue.object().string("payload", "AAAA").value("signatures", jsonvalue.array([encoded.without("payload"), plain.without("payload")])).done()
+  assert_eq(why(jwt.open(mixed.encode(), jwt.keys([a, c])?)), "malformed")
+}
+
+type Down implements jwt.Keys {
+  fn matching(self, _alg: String, _kid: String) -> List[jwt.Key]! {
+    Unavailable("no database", {"reason": "keys"})
+  }
+}
+
+fn test_messages_that_are_refused() -> ! {
+  let key = jwt.secret("HS256", crypto.random_bytes(32))
+  let signed = fn(head: String) -> String! {
+    let start = "{b64(head)}.{b64("x")}"
+    "{start}.{base64.url_encode(key.sign(start.to_bytes())?)}"
+  }
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"HS256\"\}")?, key)), "opened")
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"none\"\}")?, key)), "algorithm")
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"HS256\",\"alg\":\"HS256\"\}")?, key)), "malformed")
+  assert_eq(why(jwt.open(signed("[]")?, key)), "malformed")
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"HS256\",\"b64\":true\}")?, key)), "critical")
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"HS256\",\"crit\":[]\}")?, key)), "critical")
+  assert_eq(why(jwt.open(signed("\{\"alg\":\"HS256\",\"crit\":[\"exp\"]\}")?, key)), "critical")
+
+  // A critical name is fine when the program says it looks at it, and it's
+  // there.
+  let rules = jwt.Rules(critical: ["exp"])
+  assert_eq(why(jwt.open_with(signed("\{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"exp\":5\}")?, key, rules)), "opened")
+  assert_eq(why(jwt.open_with(signed("\{\"alg\":\"HS256\",\"crit\":[\"exp\"]\}")?, key, rules)), "critical")
+
+  // The JSON form: names in both headers, nothing protected, two shapes.
+  let good = jsonvalue.parse(jwt.payload(body()).sign_json([key])?)
+  let with_header = fn(text: String) -> String! {
+    good.with("header", jsonvalue.parse(text)?).encode()
+  }
+  assert_eq(why(jwt.open(with_header("\{\"kid\":\"x\"\}")?, key)), "opened")
+  assert_eq(why(jwt.open(with_header("\{\"alg\":\"HS256\"\}")?, key)), "malformed")
+  assert_eq(why(jwt.open(with_header("\{\"crit\":[\"b64\"]\}")?, key)), "critical")
+  assert_eq(why(jwt.open(good.without("protected").encode(), key)), "algorithm")
+  assert_eq(why(jwt.open(good.with("signatures", jsonvalue.array([])).encode(), key)), "malformed")
+  assert_eq(why(jwt.open("\{\"payload\":\"\",\"signatures\":[]\}", key)), "malformed")
+  assert_eq(why(jwt.open("\{", key)), "malformed")
+
+  // Keys that can't be had aren't the message's fault.
+  assert_eq(why(jwt.open(good.encode(), Down())), "keys")
+  assert_eq(why(jwt.open(jwt.payload(body()).sign_json([key, key])?, Down())), "keys")
+}
+
+// ================================================================ encrypted
+
+fn test_encrypt_and_decrypt() -> ! {
+  let secret = crypto.random_bytes(32)
+  for lock in [jwt.a256gcm(secret)?, jwt.a256gcmkw(secret)?] {
+    let named = lock.named("safe")
+    let text = jwt.payload(body()).cty("json").encrypt(named)
+    assert_eq(text.split(".").len(), 5)
+    let o = jwt.decrypt(text, [named])
+    assert_eq(o.payload, body())
+    assert_eq(o.key_id, "safe")
+    assert_eq(jwt.decrypt(text, [jwt.a256gcm(crypto.random_bytes(32))?, jwt.a256gcmkw(crypto.random_bytes(32))?, lock]).payload, body())
+    assert_eq(why(jwt.decrypt(text, [lock.named("other")])), "decrypt")
+    assert(text != jwt.payload(body()).cty("json").encrypt(named)?)
+
+    let shown = jwt.payload(body()).beside("montreal".to_bytes()).encrypt_json([named])
+    assert_eq(jwt.decrypt(shown, [named]).payload, body())
+    assert_eq(why(jwt.decrypt(shown.replace(b64("montreal"), b64("Montreal")), [named])), "decrypt")
+    refused(jwt.payload(body()).beside(body()).encrypt(lock), "use encrypt_json")
+  }
+}
+
+fn test_encrypted_text_that_was_changed() -> ! {
+  let lock = jwt.a256gcmkw(crypto.random_bytes(32))
+  let direct = jwt.a256gcm(crypto.random_bytes(32))
+  for l in [lock, direct] {
+    let text = jwt.payload(body()).encrypt(l)
+    for i in 0..text.len() {
+      let letter = if text.slice(i, i + 1) == "B" { "C" } else { "B" }
+      assert(why(jwt.decrypt(text.slice(0, i) + letter + text.slice(i + 1, text.len()), [l])) != "opened")
+      assert(why(jwt.decrypt(text.slice(0, i), [l])) != "opened")
+    }
+  }
+
+  // Parts of the wrong size, never a stop of the program.
+  let p = jwt.payload(body()).encrypt(lock).split(".")
+  let d = jwt.payload(body()).encrypt(direct).split(".")
+  assert_eq(why(jwt.decrypt("{p[0]}.AAAA.{p[2]}.{p[3]}.{p[4]}", [lock])), "decrypt")
+  assert_eq(why(jwt.decrypt("{d[0]}.AAAA.{d[2]}.{d[3]}.{d[4]}", [direct])), "decrypt")
+  assert_eq(why(jwt.decrypt("{p[0]}.{p[1]}.AAAA.{p[3]}.{p[4]}", [lock])), "decrypt")
+  assert_eq(why(jwt.decrypt("{p[0]}.{p[1]}.{p[2]}.{p[3]}.AAAA", [lock])), "decrypt")
+  assert_eq(why(jwt.decrypt("a.b.c", [lock])), "malformed")
+  assert_eq(why(jwt.decrypt("", [lock])), "malformed")
+  assert_eq(why(jwt.decrypt_with(p.join("."), [lock], jwt.Rules(max_size: 5))), "too_large")
+}
+
+fn test_encryption_headers_that_are_refused() -> ! {
+  let secret = crypto.random_bytes(32)
+  let lock = jwt.a256gcm(secret)
+  let closed = fn(head: String) -> String {
+    let iv = crypto.random_bytes(12)
+    let h = b64(head)
+    let sealed = crypto.aes256_gcm_seal(secret, iv, body(), h.to_bytes())
+    let n = sealed.len() - 16
+    "{h}..{base64.url_encode(iv)}.{base64.url_encode(sealed.slice(0, n))}.{base64.url_encode(sealed.slice(n, n + 16))}"
+  }
+  assert_eq(why(jwt.decrypt(closed("\{\"alg\":\"dir\",\"enc\":\"A256GCM\"\}"), [lock])), "opened")
+  assert_eq(why(jwt.decrypt(closed("\{\"alg\":\"dir\",\"enc\":\"A128GCM\"\}"), [lock])), "algorithm")
+  assert_eq(why(jwt.decrypt(closed("\{\"alg\":\"dir\",\"enc\":\"A256GCM\",\"zip\":\"DEF\"\}"), [lock])), "algorithm")
+  assert_eq(why(jwt.decrypt(closed("\{\"alg\":\"dir\",\"enc\":\"A256GCM\",\"crit\":[\"x\"]\}"), [lock])), "critical")
+  assert_eq(why(jwt.decrypt(closed("\{\"alg\":\"A256KW\",\"enc\":\"A256GCM\"\}"), [lock])), "decrypt")
+}
+
+fn test_several_readers() -> ! {
+  let ana = jwt.a256gcmkw(crypto.random_bytes(32)).named("ana")
+  let luc = jwt.a256gcmkw(crypto.random_bytes(32)).named("luc")
+  let bank = jwt.rsa_oaep(crypto.rsa_public_pem(crypto.rsa_generate(2048))?).named("bank")
+  let text = jwt.payload(body()).encrypt_json([bank, ana, luc])
+  assert_eq(jwt.decrypt(text, [ana]).fitting, [1])
+  assert_eq(jwt.decrypt(text, [luc]).payload, body())
+  assert_eq(jwt.decrypt(text, [luc]).key_id, "luc")
+
+  // Encrypting for someone's public key isn't reading it.
+  assert_eq(why(jwt.decrypt(text, [bank])), "decrypt")
+  let alone = jwt.payload(body()).encrypt_json([bank])
+  assert_eq(why(jwt.decrypt(alone, [bank])), "decrypt")
+  assert_eq(why(jwt.decrypt_with(text, [luc], jwt.Rules(max_signatures: 2))), "malformed")
+  refused(jwt.payload(body()).encrypt_json([]), "no lock to encrypt with")
+  refused(jwt.payload(body()).encrypt_json([ana, jwt.a256gcm(crypto.random_bytes(32))?]), "for one reader")
+
+  // The shapes a message can't have.
+  let tree = jsonvalue.parse(text)
+  assert_eq(why(jwt.decrypt(tree.with("encrypted_key", jsonvalue.string("AAAA")).encode(), [luc])), "malformed")
+  assert_eq(why(jwt.decrypt(tree.with("recipients", jsonvalue.array([])).encode(), [luc])), "malformed")
+
+  // What all readers share may be in a header that isn't protected.
+  let shared = tree.with("unprotected", jsonvalue.parse("\{\"jku\":\"https://shop.example\"\}")?)
+  assert_eq(jwt.decrypt(shared.encode(), [luc]).payload, body())
+  let twice = tree.with("unprotected", jsonvalue.parse("\{\"kid\":\"x\"\}")?)
+  assert_eq(why(jwt.decrypt(twice.encode(), [luc])), "malformed")
+}
+
+fn test_tokens_that_are_encrypted() -> ! {
+  let key = jwt.generate("ES256")
+  let lock = jwt.a256gcmkw(crypto.random_bytes(32)).named("new")
+  let old = jwt.a256gcmkw(crypto.random_bytes(32)).named("old")
+
+  // Signed inside: the signature says who, the lock who may read.
+  let token = jwt.claims({"sub": "ana"}).sign_and_encrypt(key, old)
+  let g = jwt.guard(key).inside(lock).inside(old)
+  assert_eq(g.verify(token).subject, "ana")
+  assert_eq(g.verify(token).algorithm, "ES256")
+  match g.verify(jwt.sign({"sub": "ana"}, key)?) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+  }
+  match jwt.guard(jwt.generate("ES256")).inside(old).verify(token) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "signature")
+  }
+
+  // Encrypted only, with a secret both sides have.
+  let quiet = jwt.claims({"sub": "luc"}).audience("shop").encrypt(lock)
+  let t = jwt.sealed(lock).audience("shop").verify(quiet)
+  assert_eq([t.subject, t.algorithm, t.key_id, t.kind], ["luc", "A256GCMKW", "new", "JWT"])
+  match jwt.sealed(lock).verify(quiet) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "audience")
+  }
+
+  // With a public key, anybody could have made it.
+  let bank = jwt.rsa_oaep(key_pem()?)
+  refused(jwt.claims({"sub": "luc"}).encrypt(bank), "could come from anyone")
+  match jwt.sealed(bank) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.contains("doesn't say who made the token"))
+  }
+  assert_eq(jwt.claims({"sub": "luc"}).sign_and_encrypt(key, bank).split(".").len(), 5)
+}
+
+private fn key_pem() -> String! {
+  crypto.rsa_public_pem(crypto.rsa_generate(2048))
+}
+
+fn test_locks() -> ! {
+  let why_lock = fn(l: jwt.Lock!) -> String {
+    match l {
+      ok(lock) -> lock.algorithm
+      err(e) -> e.message
+    }
+  }
+  let k = base64.url_encode(crypto.random_bytes(32))
+  assert(why_lock(jwt.a256gcm("short".to_bytes())).contains("has 32 bytes, and this has 5"))
+  assert_eq(why_lock(jwt.lock_jwk("\{\"kty\":\"oct\",\"alg\":\"dir\",\"k\":\"{k}\"\}")), "dir")
+  assert_eq(why_lock(jwt.lock_jwk("\{\"kty\":\"oct\",\"alg\":\"A256GCM\",\"k\":\"{k}\"\}")), "dir")
+  assert_eq(why_lock(jwt.lock_jwk("\{\"kty\":\"oct\",\"alg\":\"A256GCMKW\",\"k\":\"{k}\"\}")), "A256GCMKW")
+  let rsa = jwt.generate("RS256").jwk().replace("RS256", "RSA-OAEP").replace("\"sig\"", "\"enc\"")
+  assert_eq(why_lock(jwt.lock_jwk(rsa)), "RSA-OAEP")
+  assert(why_lock(jwt.lock_jwk("\{\"kty\":\"oct\",\"alg\":\"A128KW\",\"k\":\"{k}\"\}")).contains("can't encrypt here"))
+  assert(why_lock(jwt.lock_jwk("\{\"kty\":\"oct\",\"use\":\"sig\"\}")).contains("not for encrypting"))
+  assert(why_lock(jwt.lock_jwk("5")).contains("isn't a JSON Web Key"))
+}

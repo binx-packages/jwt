@@ -1,0 +1,147 @@
+/*
+  Tokens in web requests: the filters for routes, where a token may be, and
+  what visitors are told.
+*/
+
+import http
+import jwt
+
+type Session {
+  user: Int
+  city: String = "Montreal"
+}
+
+private fn key() -> jwt.Key! {
+  jwt.hs256("a secret of thirty-two letters..")
+}
+
+private fn hello(req: http.Request) -> http.Response! {
+  let session: Session = jwt.user(req)
+  http.text("{session.user} from {session.city}")
+}
+
+private fn about(req: http.Request) -> http.Response! {
+  let t = jwt.token_of(req)
+  http.text("{t.subject} {t.algorithm} {t.key_id} {t.kind} {t.has_scope("orders")}")
+}
+
+private fn ask(path: String, token: String) -> http.Request {
+  http.incoming("GET", path).with_header("Authorization", "Bearer {token}")
+}
+
+fn test_protected_routes() -> ! {
+  let auth = jwt.guard(key()?)
+  let app = http.routes().get("/hello", hello).get("/about", about).around(auth.protect)
+
+  let token = jwt.claims(Session(user: 7)).subject("ana").claim("scope", "orders").sign(key()?.named("k1"))
+  assert_eq(app.answer(ask("/hello", token)).body, "7 from Montreal")
+  assert_eq(app.answer(ask("/about", token)).body, "ana HS256 k1 JWT true")
+
+  // "bearer" in any case; another scheme is no token.
+  let lower = http.incoming("GET", "/hello").with_header("Authorization", "bearer {token}")
+  assert_eq(app.answer(lower).code, 200)
+  let basic = http.incoming("GET", "/hello").with_header("Authorization", "Basic {token}")
+  assert_eq(app.answer(basic).code, 401)
+}
+
+fn test_visitors_are_told_nothing() -> ! {
+  let auth = jwt.guard(key()?).realm("Montreal \"shop\"")
+  let app = http.routes().get("/hello", hello).around(auth.protect)
+
+  let without = app.answer(http.incoming("GET", "/hello"))
+  assert_eq(without.code, 401)
+  assert_eq(without.body, "\{\"error\":\"sign in first\",\"fields\":\{\}\}")
+  assert_eq(without.header_of("WWW-Authenticate") ?? "", "Bearer realm=\"Montreal \\\"shop\\\"\"")
+
+  // Expired, signed by someone else, or no token at all: the same answer.
+  let old = jwt.claims(Session(user: 7)).claim("exp", 5).sign(key()?)
+  let theirs = jwt.sign(Session(user: 7), jwt.generate("HS256")?)
+  for token in [old, theirs, "x"] {
+    let answer = app.answer(ask("/hello", token))
+    assert_eq(answer.code, 401)
+    assert_eq(answer.body, without.body)
+    assert((answer.header_of("WWW-Authenticate") ?? "").ends_with(", error=\"invalid_token\""))
+  }
+  let plain = http.routes().get("/hello", hello).around(jwt.guard(key()?).protect)
+  assert_eq(plain.answer(http.incoming("GET", "/hello")).header_of("WWW-Authenticate") ?? "", "Bearer")
+}
+
+private fn write_down(log: Channel[String]) -> fn(Error) {
+  fn(e: Error) {
+    log.send(e.fields["reason"] ?? "?")
+  }
+}
+
+fn test_the_log_is_told_everything() -> ! {
+  let log: Channel[String] = channel()
+  let auth = jwt.guard(key()?).log(write_down(log))
+  let app = http.routes().get("/hello", hello).before(auth.required)
+
+  assert_eq(app.answer(http.incoming("GET", "/hello")).code, 401)
+  assert_eq(log.receive() ?? "", "missing")
+  assert_eq(app.answer(ask("/hello", "x")).code, 401)
+  assert_eq(log.receive() ?? "", "malformed")
+  assert_eq(app.answer(ask("/hello", jwt.claims({"exp": 5}).sign(key()?)?)).code, 401)
+  assert_eq(log.receive() ?? "", "expired")
+
+  // `before` answers yes or no, and doesn't keep the token for the route.
+  assert_eq(app.answer(ask("/hello", jwt.sign(Session(user: 7), key()?)?)).code, 500)
+}
+
+type Closed implements jwt.Keys {
+  fn matching(self, _alg: String, _kid: String) -> List[jwt.Key]! {
+    Unavailable("the database at 10.0.0.7 is down")
+  }
+}
+
+fn test_other_answers() -> ! {
+  let token = jwt.claims(Session(user: 7)).claim("scope", "orders:read").sign(key()?)
+
+  // Known, but not allowed: a 403.
+  let writers = http.routes().get("/hello", hello).around(jwt.guard(key()?).scope("orders:write").protect)
+  let no = writers.answer(ask("/hello", token))
+  assert_eq(no.code, 403)
+  assert_eq(no.body, "\{\"error\":\"you may not do this\",\"fields\":\{\}\}")
+  let readers = http.routes().get("/hello", hello).around(jwt.guard(key()?).scope("orders:read").protect)
+  assert_eq(readers.answer(ask("/hello", token)).code, 200)
+
+  // The keys can't be had: a 503 that says nothing about them.
+  let down = http.routes().get("/hello", hello).around(jwt.guard(Closed()).protect)
+  let later = down.answer(ask("/hello", token))
+  assert_eq(later.code, 503)
+  assert_eq(later.body, "\{\"error\":\"try again later\",\"fields\":\{\}\}")
+}
+
+private fn whoami(req: http.Request) -> http.Response! {
+  let session: Session = jwt.guard(key()?).from_cookie("session").user(req)
+  http.text("{session.user}")
+}
+
+fn test_one_route_alone() -> ! {
+  let app = http.routes().get("/me", whoami)
+  let token = jwt.sign(Session(user: 9), key()?)
+  assert_eq(app.answer(ask("/me", token)).body, "9")
+  assert_eq(app.answer(http.incoming("GET", "/me")).code, 401)
+}
+
+fn test_other_places_for_a_token() -> ! {
+  let token = jwt.sign(Session(user: 7), key()?)
+  let auth = jwt.guard(key()?).from_cookie("session").from_header("X-Token").from_query("access_token")
+  let app = http.routes().get("/hello", hello).around(auth.protect)
+  assert_eq(app.answer(http.incoming("GET", "/hello").with_header("Cookie", "session={token}")).code, 200)
+  assert_eq(app.answer(http.incoming("GET", "/hello").with_header("X-Token", token)).code, 200)
+  assert_eq(app.answer(http.incoming("GET", "/hello?access_token={token}")).code, 200)
+  assert_eq(app.answer(ask("/hello", token)).code, 200)
+
+  // Only the places that were named.
+  let usual = http.routes().get("/hello", hello).around(jwt.guard(key()?).protect)
+  assert_eq(usual.answer(http.incoming("GET", "/hello?access_token={token}")).code, 401)
+  assert_eq(usual.answer(http.incoming("GET", "/hello").with_header("Cookie", "session={token}")).code, 401)
+}
+
+fn test_a_visitor_can_not_leave_the_notes() -> ! {
+  // What `protect` keeps for the routes never comes from the request.
+  let app = http.routes().get("/hello", hello)
+  let forged = http.incoming("GET", "/hello?jwt.payload=1").with_header("jwt.payload", "\{\"user\":1\}")
+  assert_eq(app.answer(forged).code, 500)
+}

@@ -1,0 +1,148 @@
+/*
+  Text nobody would write by accident: random, cut, nested and huge. It must
+  end in a failure, soon, and never stop the program.
+*/
+
+import base64
+import crypto
+import jsonvalue
+import jwt
+import time
+
+// Numbers that look random and are the same at every run.
+type Dice {
+  n: Int
+  last: Int = 0
+
+  var fn roll(self, sides: Int) {
+    self.n = (self.n * 1103515245 + 12345) & 2147483647
+    self.last = (self.n >> 8) % sides
+  }
+}
+
+private fn b64(text: String) -> String {
+  base64.url_encode(text.to_bytes())
+}
+
+// The text with a few letters changed, taken away, or put in twice.
+private fn spoiled(text: String, d: Dice) -> String {
+  let letters = "aB3_-.=\"\{\}[],:\\ \n"
+  var dice = d
+  var out = text
+  for _i in 0..3 {
+    dice.roll(out.len() + 1)
+    let at = dice.last
+    dice.roll(letters.len())
+    let letter = letters.slice(dice.last, dice.last + 1)
+    dice.roll(3)
+    let rest = if dice.last == 0 and at < out.len() { at + 1 } else { at }
+    out = out.slice(0, at) + letter + out.slice(rest, out.len())
+  }
+  out
+}
+
+fn test_spoiled_texts() -> ! {
+  let key = jwt.generate("ES256")
+  let lock = jwt.a256gcmkw(crypto.random_bytes(32))
+  let auth = jwt.guard(key)
+  let token = jwt.sign({"sub": "ana"}, key)
+  let message = jwt.payload("Bonjour".to_bytes()).sign_json([key])
+  let closed = jwt.payload("Bonjour".to_bytes()).encrypt_json([lock, jwt.a256gcmkw(crypto.random_bytes(32))?])
+  let set = jwt.keys([key, jwt.generate("EdDSA")?]).jwks()
+
+  var wrong = 0
+  for i in 0..1500 {
+    let d = Dice(i * 7919 + 1)
+    match auth.verify(spoiled(token, d)) {
+      ok(t) -> assert_eq(t.subject, "ana")
+      err(_) -> wrong += 1
+    }
+    match jwt.open(spoiled(message, d), key) {
+      ok(o) -> assert_eq(o.payload.to_string() ?? "", "Bonjour")
+      err(_) -> wrong += 1
+    }
+    match jwt.decrypt(spoiled(closed, d), [lock]) {
+      ok(o) -> assert_eq(o.payload.to_string() ?? "", "Bonjour")
+      err(_) -> wrong += 1
+    }
+    match jwt.jwks(spoiled(set, d)) {
+      ok(_) -> {}
+      err(_) -> wrong += 1
+    }
+  }
+  assert(wrong > 4000)
+}
+
+fn test_random_bytes_as_keys() -> ! {
+  for i in 0..300 {
+    let bytes = crypto.random_bytes(i)
+    let pem = "-----BEGIN {["PRIVATE KEY", "PUBLIC KEY", "CERTIFICATE"][i % 3]}-----\n{base64.encode(bytes)}\n-----END {["PRIVATE KEY", "PUBLIC KEY", "CERTIFICATE"][i % 3]}-----\n"
+    for a in ["RS256", "ES256", "EdDSA"] {
+      match jwt.key(a, pem) {
+        ok(_) -> assert(false)
+        err(_) -> {}
+      }
+    }
+    let n = base64.url_encode(bytes)
+    for text in ["\{\"kty\":\"RSA\",\"alg\":\"RS256\",\"n\":\"{n}\",\"e\":\"AQAB\"\}", "\{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{n}\",\"y\":\"{n}\"\}"] {
+      match jwt.jwk(text) {
+        ok(k) -> assert(not k.verify(bytes, bytes))
+        err(_) -> {}
+      }
+    }
+  }
+}
+
+fn test_deep_and_long_json() -> ! {
+  let key = jwt.secret("HS256", crypto.random_bytes(32))
+  let start = time.now()
+  let auth = jwt.guard(key).without_expiry().max_size(3_000_000)
+
+  // A hundred thousand lists, one in the other, in the header and the claims.
+  let deep = "\{\"a\":" + "[".repeat(100_000) + "]".repeat(100_000) + "\}"
+  for text in ["{b64(deep)}.e30.AAAA", "{b64("\{\"alg\":\"HS256\"\}")}.{b64(deep)}.AAAA"] {
+    match auth.verify(text) {
+      ok(_) -> assert(false)
+      err(_) -> {}
+    }
+    match jwt.open_with(text, key, jwt.Rules(max_size: 3_000_000)) {
+      ok(_) -> assert(false)
+      err(_) -> {}
+    }
+  }
+  match jwt.claims_json(deep) {
+    ok(_) -> assert(false)
+    err(_) -> {}
+  }
+
+  // Signed by us, but nested too deep to read as claims.
+  match auth.verify(jwt.payload(deep.to_bytes()).sign(key)?) {
+    ok(_) -> {}
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+  }
+
+  // A million dots, a million audiences.
+  match auth.verify(".".repeat(1_000_000)) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+  }
+  let crowd = "\{\"aud\":[\"a\"" + ",\"a\"".repeat(400_000) + "]\}"
+  match auth.audience("b").verify(jwt.payload(crowd.to_bytes()).sign(key)?) {
+    ok(_) -> assert(false)
+    err(e) -> assert(e.message.len() < 400)
+  }
+  assert(start.since().in_seconds() < 20)
+}
+
+fn test_many_signatures_cost_little() -> ! {
+  // Each signature is a slow check: more than 16 are refused before any.
+  let key = jwt.generate("RS256")
+  let one = jsonvalue.parse(jwt.payload("x".to_bytes()).sign_json([key])?).without("payload").encode()
+  let text = "\{\"payload\":\"eA\",\"signatures\":[{one}{",{one}".repeat(1000)}]\}"
+  let start = time.now()
+  match jwt.open(text, key) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "malformed")
+  }
+  assert(start.since().in_ms() < 1000)
+}

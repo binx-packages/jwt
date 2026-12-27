@@ -1,0 +1,319 @@
+/*
+  The examples of RFC 7515, 7517, 7520, 7638, 7797 and 8037, and the
+  signature, key and encryption tests of Project Wycheproof. Both are made
+  by tools/make_testdata.py: see NOTICE.
+*/
+
+import base64
+import fs
+import jsonvalue
+import jwt
+import time
+
+private fn data(name: String) -> jsonvalue.Value! {
+  jsonvalue.parse(fs.read("testdata/{name}.json")?)
+}
+
+private fn at(v: jsonvalue.Value, path: String) -> jsonvalue.Value {
+  v.pointer(path) ?? jsonvalue.string("")
+}
+
+private fn text(v: jsonvalue.Value, name: String) -> String {
+  (v.get(name) ?? jsonvalue.string("")).as_string() ?? ""
+}
+
+// ================================================================ the RFCs
+
+// Every key of an RFC that can sign here, for each algorithm it could have.
+private fn rfc_keys(v: jsonvalue.Value) -> List[jwt.Key] {
+  var out: List[jwt.Key] = []
+  for k in at(v, "/keys").items() {
+    for a in jwt.ALGORITHMS {
+      match jwt.key(a, k.encode()) {
+        ok(key) -> out.push(key.named(""))
+        err(_) -> {}
+      }
+    }
+  }
+  out
+}
+
+type Any implements jwt.Keys {
+  list: List[jwt.Key]
+
+  // Any key of the algorithm, whatever its name.
+  fn matching(self, alg: String, _kid: String) -> List[jwt.Key] {
+    var out: List[jwt.Key] = []
+    for k in self.list {
+      if k.algorithm == alg {
+        out.push(k)
+      }
+    }
+    out
+  }
+}
+
+// How many of a list of messages open, and the reasons of the others.
+private fn opened(messages: List[String], keys: jwt.Keys) -> String {
+  var good = 0
+  var why: List[String] = []
+  for m in messages {
+    match jwt.open(m, keys) {
+      ok(_) -> good += 1
+      err(e) -> why.push(e.fields["reason"] ?? "?")
+    }
+  }
+  "{good} {why.join(" ")}".trim()
+}
+
+private fn compact(v: jsonvalue.Value) -> List[String] {
+  var out: List[String] = []
+  for c in at(v, "/compact").items() {
+    out.push(c.as_string() ?? "")
+  }
+  out
+}
+
+// The JSON messages that have their payload.
+private fn whole(v: jsonvalue.Value) -> List[String] {
+  var out: List[String] = []
+  for o in at(v, "/json").items() {
+    if o.has("payload") {
+      out.push(o.encode())
+    }
+  }
+  out
+}
+
+fn test_rfc_7515_signatures() -> ! {
+  let v = at(data("rfc")?, "/7515")
+  let keys = Any(rfc_keys(v))
+
+  // HS256, RS256, ES256 and ES512; "none", and a "crit" nobody knows.
+  assert_eq(opened(compact(v), keys), "4 algorithm critical")
+  assert_eq(opened(whole(v), keys), "2")
+
+  // A.1's claims, as a type.
+  let token = compact(v)[0]
+  let joe: Joe = jwt.guard(keys).at(time_of(1300819379)).read(token)
+  assert_eq(joe.iss, "joe")
+  assert_eq(reason(jwt.guard(keys).verify(token)), "expired")
+
+  // A.6: two signatures, and each says which it is.
+  let both = jwt.open(whole(v)[0], keys)
+  assert_eq(both.fitting, [0, 1])
+  let one = jwt.open(whole(v)[0], jwt.key("ES256", at(v, "/keys/2").encode())?)
+  assert_eq(one.fitting, [1])
+  assert_eq(one.key_id, "e9bc097a-ce51-4036-9562-d2ade882db0d")
+}
+
+type Joe {
+  iss: String
+}
+
+fn test_rfc_7515_same_bytes() -> ! {
+  // HMAC and RSA with PKCS#1 v1.5 give the RFC's own signatures.
+  let v = at(data("rfc")?, "/7515")
+  for i in 0..2 {
+    let parts = compact(v)[i].split(".")
+    let key = jwt.key(["HS256", "RS256"][i], at(v, "/keys/{i}").encode())
+    let made = key.sign("{parts[0]}.{parts[1]}".to_bytes())
+    assert_eq(base64.url_encode(made), parts[2])
+  }
+}
+
+fn test_rfc_7517_sets() -> ! {
+  // A.1 has a key for encryption and one for RS256.
+  let v = at(data("rfc")?, "/7517")
+  let set = jwt.jwks("\{\"keys\":[{at(v, "/keys/1").encode()},{at(v, "/keys/2").encode()}]\}")
+  assert_eq(set.list.len(), 1)
+  assert_eq(set.first().id, "2011-04-29")
+  assert_eq(set.skipped, ["jwt: the key is for \"enc\", not for signing (\"use\")"])
+
+  // A.2, with its private key; A.3's HMAC key.
+  assert(jwt.jwk(at(v, "/keys/4").encode()).can_sign())
+  let hmac = jwt.key("HS256", at(v, "/keys/6").encode())
+  assert_eq(hmac.id, "HMAC key used in JWS spec Appendix A.1 example")
+
+  // Appendix B's certificate is for its own key.
+  let with_chain = jwt.key("RS256", at(v, "/keys/7").encode())
+  assert_eq(with_chain.id, "1b94c")
+}
+
+fn test_rfc_7520_signatures() -> ! {
+  let v = at(data("rfc")?, "/7520")
+  let keys = Any(rfc_keys(v))
+
+  // 4.1 to 4.4 and 6; the one with b64url'd header only has no payload.
+  assert_eq(opened(compact(v), keys), "5 signature")
+  assert_eq(jwt.open_detached(compact(v)[4], jwt.open(compact(v)[3], keys).payload, keys).algorithm, "HS256")
+
+  // 4.7 protects nothing, "alg" included: refused, twice.
+  assert_eq(opened(whole(v), keys), "11 algorithm algorithm")
+}
+
+fn test_rfc_7638_thumbprint() -> ! {
+  let v = at(data("rfc")?, "/7638")
+  assert_eq(jwt.jwk(at(v, "/keys/0").encode()).thumbprint(), "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+}
+
+fn test_rfc_7797_unencoded() -> ! {
+  let v = at(data("rfc")?, "/7797")
+  let key = jwt.key("HS256", at(v, "/keys/0").encode())
+  let costs = "$.02".to_bytes()
+  assert_eq(opened(whole(v), key), "2")
+  assert_eq(jwt.open(whole(v)[1], key).payload, costs)
+  assert_eq(jwt.open_detached(compact(v)[1], costs, key).payload, costs)
+  assert_eq(jwt.payload(costs).sign(key), compact(v)[0])
+  assert_eq(jwt.payload(costs).unencoded().detached().sign(key), compact(v)[1])
+}
+
+fn test_rfc_8037_ed25519() -> ! {
+  let v = at(data("rfc")?, "/8037")
+  let key = jwt.jwk(at(v, "/keys/0").encode())
+  assert_eq(key.thumbprint(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k")
+  assert_eq(jwt.payload("Example of Ed25519 signing".to_bytes()).sign(key), compact(v)[0])
+
+  let public = jwt.jwk(at(v, "/keys/1").encode())
+  assert_eq(jwt.open(compact(v)[0], public).payload.to_string() ?? "", "Example of Ed25519 signing")
+
+  // X25519 and X448 are for agreeing on a key.
+  for i in 2..6 {
+    match jwt.jwk(at(v, "/keys/{i}").encode()) {
+      ok(_) -> assert(false)
+      err(e) -> assert(e.message.contains("can't be used"))
+    }
+  }
+}
+
+// ================================================================ Project Wycheproof
+
+// Tests whose answer here isn't Wycheproof's, and why.
+private fn known_differences() -> Map[Int, String] {
+  {
+    // The key says PS256 and the token PS384: a key has one algorithm.
+    346: "key",
+    350: "key",
+
+    // The private key's "key_ops" is ["sign, verify"], one text and not two.
+    349: "no key",
+
+    // The header or the payload has a "?" in it, which isn't base64url.
+    372: "malformed",
+    373: "malformed",
+
+    // Said to be wrongly padded, but letter for letter test 357, a good one.
+    367: "",
+    370: ""
+  }
+}
+
+// The vectors say ES521 for the algorithm that RFC 7518 calls ES512.
+private fn fixed(key: jsonvalue.Value) -> String {
+  let curve = text(key, "crv")
+  if curve == "P-521" {
+    return key.with("alg", jsonvalue.string("ES512")).encode()
+  }
+  key.encode()
+}
+
+private fn try_key(key: jsonvalue.Value) -> jwt.Keys! {
+  if key.has("keys") {
+    return jwt.jwks(key.encode())
+  }
+  jwt.jwk(fixed(key))
+}
+
+private fn run(group: jsonvalue.Value, key: jsonvalue.Value) -> Int! {
+  var count = 0
+  let differences = known_differences()
+  let keys: jwt.Keys! = try_key(key)
+  for t in at(group, "/tests").items() {
+    let id = at(t, "/0").as_int() ?? 0
+    let expected = at(t, "/1").as_bool() ?? false
+    let answer = match keys {
+      ok(k) -> reason_opened(jwt.open(at(t, "/3").as_string() ?? "", k))
+      err(_) -> "no key"
+    }
+
+    // JSON messages are read too, by `open`; a token never is one.
+    let is_json = id == 17 and answer == ""
+    let why = if id == 349 and not key.has("d") { none } else { differences[id] }
+    match why {
+      some(why) -> assert_eq("{id} {answer}", "{id} {why}")
+      none -> if (answer == "") != expected and not is_json {
+        assert_eq("test {id}: {at(t, "/2").encode()} gave {answer}", "{expected}")
+      }
+    }
+    count += 1
+  }
+  count
+}
+
+private fn reason_opened(o: jwt.Opened!) -> String {
+  match o {
+    ok(_) -> ""
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+fn test_wycheproof_signatures() -> ! {
+  var count = 0
+  for g in at(data("wycheproof")?, "/signatures").items() {
+    count += run(g, at(g, "/key"))
+
+    // The same with the public half, when there is one.
+    let public = at(g, "/public")
+    if public.is_object() {
+      count += run(g, public)
+    }
+  }
+  assert_eq(count, 762)
+}
+
+fn test_wycheproof_keys() -> ! {
+  var count = 0
+  for g in at(data("wycheproof")?, "/keys").items() {
+    count += run(g, at(g, "/key"))
+  }
+  assert_eq(count, 26)
+}
+
+fn test_wycheproof_encryption() -> ! {
+  var good = 0
+  var refused: List[String] = []
+  for g in at(data("wycheproof")?, "/encryption").items() {
+    let lock = jwt.lock_jwk(at(g, "/key").encode())
+    for t in at(g, "/tests").items() {
+      match jwt.decrypt(at(t, "/3").as_string() ?? "", [lock]) {
+        ok(o) -> {
+          assert(at(t, "/1").as_bool() ?? false)
+          assert_eq(o.payload.to_string() ?? "", "foo")
+          good += 1
+        }
+        err(e) -> refused.push("{at(t, "/0").encode()} {e.fields["reason"] ?? ""}")
+      }
+    }
+  }
+
+  // Test 75 and the ones from RFC 7520 have their content in AES-CBC, which
+  // std/crypto doesn't have.
+  assert_eq(good, 2)
+  assert_eq(
+    refused,
+    ["75 algorithm", "108 algorithm", "133 algorithm", "136 algorithm", "137 algorithm", "138 algorithm", "139 algorithm"]
+  )
+}
+
+// ================================================================ small helpers
+
+private fn time_of(seconds: Int) -> time.Time {
+  time.from_unix(seconds)
+}
+
+private fn reason(t: jwt.Token!) -> String {
+  match t {
+    ok(_) -> ""
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}

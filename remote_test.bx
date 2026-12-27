@@ -1,0 +1,364 @@
+/*
+  Keys from another server: fetched once, kept, changed, and every way the
+  server can fail. The server is written here, on 127.0.0.1.
+*/
+
+import fs
+import http
+import jsonvalue
+import jwt
+import time
+
+// ================================================================ the server
+
+type Page {
+  code: Int = 200
+  body: String = ""
+  headers: List[http.Header] = []
+  wait_ms: Int = 0
+}
+
+enum Say {
+  Put(path: String, page: Page)
+  Get(path: String, reply: Channel[Page])
+  Count(path: String, reply: Channel[Int])
+}
+
+// A site whose pages can change while it runs, and that counts visits.
+type Site {
+  port: Int
+  box: Channel[Say]
+
+  fn url(self, path: String) -> String {
+    "http://127.0.0.1:{self.port}{path}"
+  }
+
+  fn put(self, path: String, page: Page) {
+    self.box.send(Put(path, page))
+  }
+
+  fn keys(self, path: String, keys: List[jwt.Key], headers: List[http.Header]) -> ! {
+    self.put(path, Page(body: jwt.keys(keys).jwks(), headers: headers))
+  }
+
+  fn visits(self, path: String) -> Int {
+    let reply: Channel[Int] = channel()
+    self.box.send(Count(path, reply))
+    reply.receive() ?? -1
+  }
+}
+
+private fn keep_pages(box: Channel[Say]) {
+  var pages: Map[String, Page] = {}
+  var counts: Map[String, Int] = {}
+  for m in box {
+    match m {
+      Put(path, page) -> {
+        pages[path] = page
+      }
+      Get(path, reply) -> {
+        counts[path] = (counts[path] ?? 0) + 1
+        reply.send(pages[path] ?? Page(code: 404))
+      }
+      Count(path, reply) -> reply.send(counts[path] ?? 0)
+    }
+  }
+}
+
+private fn serve(port: Int, box: Channel[Say]) {
+  http.serve_at("127.0.0.1", port, fn(req: http.Request) -> http.Response {
+    let reply: Channel[Page] = channel()
+    box.send(Get(req.path, reply))
+    let page = reply.receive() ?? Page(code: 500)
+    time.sleep(page.wait_ms)
+    http.Response(page.code, "application/json", page.body, page.headers)
+  }, http.Immediate) catch e {
+    print("the test server stopped: {e.message}")
+  }
+}
+
+private fn site(port: Int) -> Site {
+  let box: Channel[Say] = channel()
+  spawn keep_pages(box)
+  spawn serve(port, box)
+  let s = Site(port, box)
+  for _i in 0..200 {
+    match http.get(s.url("/up")) {
+      ok(_) -> return s
+      err(_) -> time.sleep(10)
+    }
+  }
+  s
+}
+
+private fn why(t: jwt.Token!) -> String {
+  match t {
+    ok(_) -> "taken"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+private fn token(key: jwt.Key) -> String! {
+  jwt.sign({"sub": "ana"}, key)
+}
+
+// Fetches again as soon as it's asked.
+private fn eager() -> jwt.Fetch {
+  jwt.Fetch(wait_seconds: 0, retry_seconds: 0, timeout_ms: 3000)
+}
+
+// ================================================================ fetching and keeping
+
+fn test_keys_are_fetched_once_and_kept() -> ! {
+  let s = site(27610)
+  let key = jwt.generate("RS256").named("a")
+  s.keys("/keys", [key], [])
+  let auth = jwt.guard(jwt.remote(s.url("/keys"))?)
+  assert_eq(s.visits("/keys"), 0)
+
+  // Twenty requests at once: one fetch.
+  let done: Channel[String] = channel()
+  let t = token(key)
+  for _i in 0..20 {
+    spawn check_one(auth, t, done)
+  }
+  for _i in 0..20 {
+    assert_eq(done.receive() ?? "", "taken")
+  }
+  assert_eq(s.visits("/keys"), 1)
+
+  // The server goes away: the kept keys are enough.
+  s.put("/keys", Page(code: 500))
+  assert_eq(why(auth.verify(t)), "taken")
+
+  // Made-up names don't make it fetch again and again.
+  for i in 0..5 {
+    assert(why(auth.verify(token(jwt.generate("ES256").named("made-up-{i}"))?)).starts_with("key: "))
+  }
+  assert_eq(s.visits("/keys"), 1)
+}
+
+private fn check_one(auth: jwt.Guard, t: String, done: Channel[String]) {
+  done.send(why(auth.verify(t)))
+}
+
+fn test_a_new_key_is_found() -> ! {
+  let s = site(27611)
+  let old = jwt.generate("ES256").named("2026")
+  let new = jwt.generate("ES256").named("2027")
+  s.keys("/keys", [old], [])
+  let auth = jwt.guard(jwt.remote_with(s.url("/keys"), eager())?)
+  assert_eq(why(auth.verify(token(old)?)), "taken")
+  assert(why(auth.verify(token(new)?)).starts_with("key: "))
+
+  s.keys("/keys", [new, old], [])
+  assert_eq(why(auth.verify(token(new)?)), "taken")
+  assert_eq(why(auth.verify(token(old)?)), "taken")
+
+  // The old one is taken away, and forgotten at the next fetch.
+  s.keys("/keys", [new], [])
+  assert(why(auth.verify(token(old.named("other"))?)).starts_with("key: "))
+  assert(why(auth.verify(token(old)?)).starts_with("key: "))
+}
+
+fn test_old_keys_are_fetched_again_in_the_background() -> ! {
+  let s = site(27612)
+  let key = jwt.generate("ES256").named("a")
+  s.keys("/keys", [key], [http.Header("Cache-Control", "max-age=0")])
+  let settings = jwt.Fetch(least_seconds: 0, wait_seconds: 0, retry_seconds: 0, stale_seconds: 1)
+  let auth = jwt.guard(jwt.remote_with(s.url("/keys"), settings)?)
+  auth.ready()
+  assert_eq(s.visits("/keys"), 1)
+
+  // Too old at once, so each check has them fetched, and doesn't wait.
+  s.put("/keys", Page(code: 500, wait_ms: 100))
+  time.sleep(5)
+  let start = time.now()
+  assert_eq(why(auth.verify(token(key)?)), "taken")
+  assert(start.since().in_ms() < 90)
+  time.sleep(300)
+  assert_eq(s.visits("/keys"), 2)
+
+  // Past `stale_seconds` they aren't used any more.
+  time.sleep(900)
+  assert(why(auth.verify(token(key)?)).contains("can't be had"))
+}
+
+// ================================================================ a server that fails
+
+private fn problem(url: String, f: jwt.Fetch) -> String {
+  let r = jwt.remote_with(url, f) catch e {
+    return e.message
+  }
+  let answer = match r.ready() {
+    ok -> "ready"
+    err(e) -> match e.kind {
+      Unavailable -> e.message
+      _ -> "another kind: {e.message}"
+    }
+  }
+  r.close()
+  answer
+}
+
+private fn has(text: String, part: String) {
+  if not text.contains(part) {
+    assert_eq(text, part)
+  }
+}
+
+fn test_every_way_to_fail() -> ! {
+  let s = site(27613)
+  let ec = jwt.generate("ES256")
+  let f = eager()
+  s.keys("/good", [ec], [])
+  assert_eq(problem(s.url("/good"), f), "ready")
+
+  has(problem(s.url("/nothing"), f), "answered 404")
+  s.put("/text", Page(body: "<html>"))
+  has(problem(s.url("/text"), f), "the key set isn't JSON")
+  s.put("/empty", Page(body: "\{\"keys\":[]\}"))
+  has(problem(s.url("/empty"), f), "no key to use in the set")
+  s.put("/secret", Page(body: "\{\"keys\":[{jwt.generate("HS256").private_jwk()?}]\}"))
+  has(problem(s.url("/secret"), f), "none of the keys is for RS256")
+  has(problem(s.url("/good"), jwt.Fetch(algorithms: ["RS256"])), "none of the keys is for RS256")
+  has(problem(s.url("/good"), jwt.Fetch(max_size: 20)), "can't be had")
+
+  let two = "\{\"keys\":[{jwt.generate("ES256").jwk()?},{ec.jwk()?}]\}"
+  s.put("/two", Page(body: two))
+  has(problem(s.url("/two"), jwt.Fetch(max_keys: 1)), "2 keys, more than 1")
+  has(problem("http://127.0.0.1:27699/keys", f), "can't be had")
+
+  // Nobody answers in time.
+  s.put("/slow", Page(body: two, wait_ms: 500))
+  let start = time.now()
+  has(problem(s.url("/slow"), jwt.Fetch(timeout_ms: 100)), "can't be had")
+  assert(start.since().in_ms() < 450)
+
+  // The failure is remembered for a while: the server isn't asked by every
+  // visitor.
+  let r = jwt.remote_with(s.url("/later"), jwt.Fetch(retry_seconds: 60))
+  let auth = jwt.guard(r)
+  has(why(auth.verify(token(ec)?)), "keys: jwt: the keys of")
+  has(why(auth.verify(token(ec)?)), "answered 404")
+  assert_eq(s.visits("/later"), 1)
+
+  // Nobody keeps the keys any more.
+  let gone = jwt.remote_with(s.url("/good"), jwt.Fetch(timeout_ms: 1))
+  gone.close()
+  has(why(jwt.guard(gone).verify(token(ec)?)), "didn't come in time")
+}
+
+fn test_too_many_wait() -> ! {
+  let s = site(27614)
+  let key = jwt.generate("ES256")
+  s.put("/keys", Page(body: jwt.keys([key]).jwks(), wait_ms: 200))
+  let auth = jwt.guard(jwt.remote_with(s.url("/keys"), jwt.Fetch(max_waiting: 1))?)
+  let done: Channel[String] = channel()
+  let t = token(key)
+  for _i in 0..3 {
+    spawn check_one(auth, t, done)
+  }
+  var taken = 0
+  for _i in 0..3 {
+    let answer = done.receive() ?? ""
+    if answer == "taken" {
+      taken += 1
+    } else {
+      has(answer, "too many requests wait for them")
+    }
+  }
+  assert_eq(taken, 1)
+}
+
+fn test_redirects() -> ! {
+  let s = site(27615)
+  let key = jwt.generate("ES256")
+  s.keys("/keys", [key], [])
+  s.put("/moved", Page(code: 302, headers: [http.Header("Location", s.url("/keys"))]))
+  assert_eq(problem(s.url("/moved"), eager()), "ready")
+  has(problem(s.url("/moved"), jwt.Fetch(redirects: 0)), "more than 0 redirects")
+
+  // Never to an address anyone on the way could answer for.
+  s.put("/away", Page(code: 302, headers: [http.Header("Location", "http://shop.example/keys")]))
+  has(problem(s.url("/away"), eager()), "isn't https://")
+  s.put("/lost", Page(code: 302))
+  has(problem(s.url("/lost"), eager()), "answered 302")
+}
+
+private fn refusal(r: jwt.Remote!) -> String {
+  match r {
+    ok(_) -> "made"
+    err(e) -> e.message
+  }
+}
+
+fn test_addresses() {
+  assert_eq(refusal(jwt.remote("https://shop.example/keys")), "made")
+  assert_eq(refusal(jwt.remote("http://localhost/keys")), "made")
+  has(refusal(jwt.remote("http://shop.example/keys")), "isn't https://")
+  has(refusal(jwt.remote("http://localhost.shop.example/keys")), "isn't https://")
+  has(refusal(jwt.remote("http://localhost@shop.example/keys")), "isn't https://")
+  has(refusal(jwt.remote("http://shop.example?@localhost")), "isn't https://")
+  has(refusal(jwt.remote("http://localhost:80@shop.example/keys")), "isn't https://")
+  has(refusal(jwt.remote("shop.example/keys")), "starts with https://")
+  assert_eq(refusal(jwt.remote_with("http://shop.example/keys", jwt.Fetch(allow_http: true))), "made")
+  has(refusal(jwt.remote_with("https://shop.example", jwt.Fetch(algorithms: ["HS256"]))), "can't be for \"HS256\"")
+  has(refusal(jwt.remote_with("https://shop.example", jwt.Fetch(timeout_ms: 0))), "of 1 or more")
+  has(refusal(jwt.remote_with("https://shop.example", jwt.Fetch(most_seconds: 5))), "less than least_seconds")
+}
+
+// ================================================================ sign-in services
+
+fn test_a_sign_in_service() -> ! {
+  // As Google and Auth0 do it: a page that says where the keys are, and
+  // RSA keys that may not say their algorithm.
+  let s = site(27616)
+  let key = jwt.generate("RS256").named("a")
+  let bare = jsonvalue.parse(key.jwk()?).without("alg").encode()
+  s.put("/keys", Page(body: "\{\"keys\":[{bare}]\}"))
+  let me = s.url("/")
+  s.put("/.well-known/openid-configuration", Page(body: "\{\"issuer\":\"{me}\",\"jwks_uri\":\"{s.url("/keys")}\",\"scopes_supported\":[\"openid\"]\}"))
+
+  let auth = jwt.discover(me).audience("montreal-shop")
+  auth.ready()
+  let good = jwt.claims({"email": "ana@shop.example"}).issuer(me).audience("montreal-shop").subject("1066").sign(key)
+  let person: Person = auth.read(good)
+  assert_eq(person.email, "ana@shop.example")
+  has(why(auth.verify(jwt.claims({"a": 1}).issuer(me).audience("other-shop").sign(key)?)), "audience: ")
+  has(why(auth.verify(jwt.claims({"a": 1}).issuer("https://other.example").audience("montreal-shop").sign(key)?)), "issuer: ")
+
+  // An RSA key that doesn't say is for one algorithm, and you say which.
+  let pss = jwt.key("PS256", key.private_pem()?).named("a")
+  has(why(auth.verify(jwt.sign({"a": 1}, pss)?)), "key: ")
+  let other = jwt.guard(jwt.remote_with(s.url("/keys"), jwt.Fetch(rsa: "PS256"))?)
+  assert_eq(why(other.verify(jwt.sign({"a": 1}, pss)?)), "taken")
+
+  // A service with another name than the one asked for.
+  let wrong = jwt.discover(s.url(""))
+  match wrong.ready() {
+    ok -> assert(false)
+    err(e) -> has(e.message, "write the issuer letter for letter")
+  }
+}
+
+type Person {
+  email: String
+}
+
+fn test_your_own_authority() -> ! {
+  // A file that isn't a certificate authority: the setting is used.
+  let file = "{fs.temp_dir()?}/ca.pem"
+  fs.write(file, "nothing")
+  has(problem("https://127.0.0.1:27698/keys", jwt.Fetch(ca_file: file, timeout_ms: 2000)), "can't be had")
+}
+
+fn test_how_long_keys_are_kept() {
+  let f = jwt.Fetch()
+  assert_eq(jwt.keep_for("", f), 3600)
+  assert_eq(jwt.keep_for("public, max-age=19800, must-revalidate", f), 19800)
+  assert_eq(jwt.keep_for("Max-Age=10", f), 300)
+  assert_eq(jwt.keep_for("max-age=99999999", f), 86400)
+  assert_eq(jwt.keep_for("max-age=soon", f), 3600)
+  assert_eq(jwt.keep_for("no-store", f), 300)
+}

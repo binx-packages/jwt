@@ -1,0 +1,415 @@
+/*
+  Making tokens, and every check of a guard.
+*/
+
+import base64
+import crypto
+import jsonvalue
+import jwt
+import time
+
+type Session {
+  user: Int
+  city: String = "Montreal"
+  note: String? = none
+}
+
+let NOW = 1_800_000_000
+
+private fn now() -> time.Time {
+  time.from_unix(NOW)
+}
+
+private fn key() -> jwt.Key! {
+  jwt.hs256("a secret of thirty-two letters..")
+}
+
+// A token with these claims, and nothing added.
+private fn made(claims: String) -> String! {
+  jwt.payload(claims.to_bytes()).typ("JWT").sign(key()?)
+}
+
+private fn why(t: jwt.Token!) -> String {
+  match t {
+    ok(_) -> "taken"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+private fn message(t: jwt.Token!) -> String {
+  match t {
+    ok(_) -> "taken"
+    err(e) -> e.message
+  }
+}
+
+private fn payload(token: String) -> String {
+  (base64.url_decode(token.split(".")[1]) ?? "".to_bytes()).to_string() ?? ""
+}
+
+// ================================================================ making
+
+fn test_the_usual_case() -> ! {
+  let token = jwt.sign(Session(user: 42, city: "Laval"), key()?)
+  let s: Session = jwt.read(token, key()?)
+  assert_eq(s.user, 42)
+  assert_eq(s.city, "Laval")
+  assert_eq(s.note ?? "nothing", "nothing")
+
+  // An hour, from now.
+  let t = jwt.guard(key()?).verify(token)
+  assert_eq((t.expires_at ?? 0) - (t.issued_at ?? 0), 3600)
+  assert(time.now().unix() - (t.issued_at ?? 0) < 60)
+}
+
+fn test_every_claim() -> ! {
+  let token = jwt.claims(Session(user: 42))
+    .issuer("https://shop.example")
+    .subject("ana")
+    .audience("shop")
+    .audience("mail")
+    .expires_in(900)
+    .not_before(now())
+    .id("t-1")
+    .claim("roles", ["admin", "clerk"])
+    .header("region", "qc")
+    .typ("at+jwt")
+    .at(now())
+    .sign(key()?.named("2027"))
+  assert_eq(
+    payload(token),
+    "\{\"user\":42,\"city\":\"Montreal\",\"iss\":\"https://shop.example\",\"sub\":\"ana\",\"nbf\":1800000000,\"jti\":\"t-1\",\"roles\":[\"admin\",\"clerk\"],\"aud\":[\"shop\",\"mail\"],\"iat\":1800000000,\"exp\":1800000900\}"
+  )
+
+  let t = jwt.guard(key()?).audience("mail").at(now()).verify(token)
+  assert_eq(t.issuer, "https://shop.example")
+  assert_eq(t.subject, "ana")
+  assert_eq(t.audience, ["shop", "mail"])
+  assert_eq(t.id, "t-1")
+  assert_eq(t.expires_at ?? 0, NOW + 900)
+  assert_eq(t.not_before ?? 0, NOW)
+  assert_eq(t.issued_at ?? 0, NOW)
+  assert_eq(t.key_id, "2027")
+  assert_eq(t.kind, "at+jwt")
+  assert_eq(t.algorithm, "HS256")
+  assert_eq((t.claim("roles") ?? jsonvalue.int(0)).encode(), "[\"admin\",\"clerk\"]")
+  assert_eq(t.text("city"), "Montreal")
+  assert_eq(t.text("user"), "")
+  assert_eq(t.text("nothing"), "")
+}
+
+fn test_one_audience_is_text() -> ! {
+  let token = jwt.claims({"a": 1}).audience("shop").at(now()).never_expires().sign(key()?)
+  assert_eq(payload(token), "\{\"a\":1,\"aud\":\"shop\",\"iat\":1800000000\}")
+  assert_eq(why(jwt.guard(key()?).audience("shop").verify(token)), "no_expiry")
+  assert_eq(why(jwt.guard(key()?).audience("shop").without_expiry().at(now()).verify(token)), "taken")
+}
+
+type Own {
+  sub: String
+  exp: Int
+  iat: Int?
+}
+
+fn test_claims_in_the_type_itself() -> ! {
+  // The type's own exp is kept; its empty iat is filled in.
+  let made = jwt.claims(Own("ana", NOW + 5, none)).at(now()).json()
+  assert_eq(made, "\{\"sub\":\"ana\",\"exp\":1800000005,\"iat\":1800000000\}")
+
+  // A call wins over the type.
+  let later = jwt.claims(Own("ana", 5, 1)).subject("luc").expires_at(now()).json()
+  assert_eq(later, "\{\"sub\":\"luc\",\"exp\":1800000000,\"iat\":1\}")
+
+  // Called twice, the last one counts.
+  assert_eq(jwt.claims({"a": 1}).id("x").id("y").at(now()).expires_in(1).json(), "\{\"a\":1,\"jti\":\"y\",\"iat\":1800000000,\"exp\":1800000001\}")
+}
+
+fn test_claims_from_json() -> ! {
+  let none_yet = jwt.claims_json("\{\}").at(now()).json()
+  assert_eq(none_yet, "\{\"iat\":1800000000,\"exp\":1800003600\}")
+  let escaped = jwt.claims_json("\{ \"\\u0065xp\" : 7 \}").at(now()).json()
+  assert_eq(escaped, "\{\"exp\":7,\"iat\":1800000000\}")
+  assert(jwt.claims_json("\{\"a\":1\}").random_id().json().contains("\"jti\":\""))
+
+  for text in ["", "\{\"a\":1,\"a\":2\}", "\{"] {
+    match jwt.claims_json(text) {
+      ok(_) -> assert(false)
+      err(e) -> assert(e.message.contains("aren't JSON"))
+    }
+  }
+}
+
+type Login {
+  user: String
+
+  #[Sensitive]
+  password: String
+}
+
+private fn not_made(token: String!, part: String) {
+  match token {
+    ok(_) -> assert_eq("made", part)
+    err(e) -> if not e.message.contains(part) {
+      assert_eq(e.message, part)
+    }
+  }
+}
+
+fn test_claims_that_are_refused() -> ! {
+  let k = key()
+  not_made(jwt.sign(Login("ana", "poutine"), k), "a #[Sensitive] field can't go in a token")
+  not_made(jwt.sign([1, 2], k), "a token holds a JSON object")
+  not_made(jwt.sign("ana", k), "a token holds a JSON object")
+  not_made(jwt.sign({"sub": 42}, k), "a standard claim has the wrong kind of value")
+  not_made(jwt.claims({"a": 1}).claim("aud", 5).sign(k), "a standard claim has the wrong kind")
+  not_made(jwt.claims({"a": 1}).expires_in(-5).sign(k), "can't last -5 seconds")
+  not_made(jwt.claims({"a": 1}).header("alg", "none").sign(k), "the header \"alg\" is written by this package")
+  not_made(jwt.sign({"a": 1}, jwt.generate("ES256").public()?), "only the private key signs")
+}
+
+// ================================================================ the text of a token
+
+fn test_text_that_is_no_token() -> ! {
+  let g = jwt.guard(key()?)
+  let good = jwt.sign({"a": 1}, key()?)
+  assert_eq(why(g.verify(good)), "taken")
+  for text in ["", ".", "..", "a.b", "a.b.c.d", "{good}.", "{good}.x", " {good}", "{good} ", "{good}=", "{good}\n", good.replace(".", ","), good.replace(".", ". ")] {
+    assert_eq("{text} {why(g.verify(text))}", "{text} malformed")
+  }
+
+  // Cut anywhere, or with one letter changed.
+  for i in 0..good.len() {
+    let cut = why(g.verify(good.slice(0, i)))
+    assert(cut == "malformed" or cut == "signature")
+    let letter = if good.slice(i, i + 1) == "B" { "C" } else { "B" }
+    let changed = why(g.verify(good.slice(0, i) + letter + good.slice(i + 1, good.len())))
+    assert(changed != "taken")
+  }
+  assert_eq(why(g.max_size(20).verify(good)), "too_large")
+  assert_eq(why(g.verify("a".repeat(20_000))), "too_large")
+}
+
+private fn with_header(header: String, claims: String) -> String! {
+  let start = "{base64.url_encode(header.to_bytes())}.{base64.url_encode(claims.to_bytes())}"
+  "{start}.{base64.url_encode(key().sign(start.to_bytes())?)}"
+}
+
+fn test_headers() -> ! {
+  let g = jwt.guard(key()?).without_expiry()
+  let ok_one = "\{\"alg\":\"HS256\"\}"
+  assert_eq(why(g.verify(with_header(ok_one, "\{\}")?)), "taken")
+  assert_eq(why(g.verify(with_header("\{\"alg\":\"none\"\}", "\{\}")?)), "algorithm")
+  assert_eq(why(g.verify(with_header("\{\"alg\":\"RS256\"\}", "\{\}")?)), "key")
+  assert_eq(message(g.verify(with_header("\{\"alg\":\"RS256\",\"kid\":\"a\"\}", "\{\}")?)), "jwt: no key called \"a\" is for the algorithm \"RS256\", which the token says it's signed with")
+  assert_eq(why(g.verify(with_header("\{\"alg\":\"HS256\",\"crit\":[\"exp\"]\}", "\{\}")?)), "critical")
+  assert_eq(why(g.verify(with_header("\{\"alg\":\"HS256\",\"crit\":[]\}", "\{\}")?)), "critical")
+  for bad in ["\{\}", "[]", "", "\{\"alg\":5\}", "\{\"alg\":\"HS256\",\"kid\":5\}", "\{\"alg\":\"HS256\"\} x"] {
+    assert_eq("{bad} {why(g.verify(with_header(bad, "\{\}")?))}", "{bad} malformed")
+  }
+
+  // A header that isn't UTF-8, and long names cut in the message.
+  let raw = base64.url_encode(Bytes.from_list([255, 254]) ?? "".to_bytes())
+  assert_eq(why(g.verify("{raw}.e30.AAAA")), "malformed")
+  let long = message(g.verify(with_header("\{\"alg\":\"{"x".repeat(5000)}\"\}", "\{\}")?))
+  assert(long.len() < 250 and long.contains("(cut)"))
+}
+
+fn test_a_key_in_the_header_is_not_used() -> ! {
+  // CVE-2018-0114: the token brings the key that fits it.
+  let theirs = jwt.generate("ES256")
+  let token = jwt.payload("\{\"exp\":9999999999\}".to_bytes()).embed_key().sign(theirs)
+  assert(token.len() > 300)
+  assert_eq(why(jwt.guard(jwt.generate("ES256")).verify(token)), "signature")
+}
+
+fn test_a_public_key_is_no_secret() -> ! {
+  // CVE-2015-9235: an HS256 token signed with the text of the public key.
+  let ours = jwt.generate("RS256")
+  let start = "{base64.url_encode("\{\"alg\":\"HS256\"\}".to_bytes())}.{base64.url_encode("\{\"exp\":9999999999\}".to_bytes())}"
+  let mac = crypto.hmac_sha256(ours.pem().to_bytes(), start.to_bytes())
+  assert_eq(why(jwt.guard(ours).verify("{start}.{base64.url_encode(mac)}")), "key")
+}
+
+// ================================================================ the claims
+
+fn test_claims_of_the_wrong_kind() -> ! {
+  let g = jwt.guard(key()?).without_expiry().ignore_audience()
+  let bad = [
+    "[]",
+    "5",
+    "",
+    "\{",
+    "\{\"exp\":\"tomorrow\"\}",
+    "\{\"exp\":1e300\}",
+    "\{\"nbf\":[]\}",
+    "\{\"iat\":-1e17\}",
+    "\{\"sub\":5\}",
+    "\{\"iss\":\{\}\}",
+    "\{\"aud\":5\}",
+    "\{\"aud\":[1]\}"
+  ]
+  for claims in bad {
+    assert_eq("{claims} {why(g.verify(made(claims)?))}", "{claims} malformed")
+  }
+  assert_eq(why(g.verify(made("\{\"aud\":null,\"exp\":null,\"sub\":null\}")?)), "taken")
+}
+
+fn test_times() -> ! {
+  let g = jwt.guard(key()?).at(now())
+  let strict = g.leeway(0)
+  let expiring = made("\{\"exp\":{NOW}\}")
+  assert_eq(why(strict.verify(expiring)), "expired")
+  assert_eq(why(strict.verify(made("\{\"exp\":{NOW + 1}\}")?)), "taken")
+  assert_eq(why(strict.verify(made("\{\"exp\":{NOW}.9\}")?)), "expired")
+
+  // A minute of leeway.
+  assert_eq(why(g.verify(expiring)), "taken")
+  assert_eq(why(g.verify(made("\{\"exp\":{NOW - 59}\}")?)), "taken")
+  assert_eq(message(g.verify(made("\{\"exp\":{NOW - 60}\}")?)), "jwt: the token expired 60 seconds ago")
+
+  // No exp: refused, unless the guard says so. An old one always is.
+  assert_eq(why(g.verify(made("\{\}")?)), "no_expiry")
+  assert_eq(why(g.without_expiry().verify(made("\{\}")?)), "taken")
+  assert_eq(why(g.without_expiry().verify(made("\{\"exp\":5\}")?)), "expired")
+
+  let from = fn(at: Int) -> String! {
+    made("\{\"exp\":9999999999,\"nbf\":{at}\}")
+  }
+  assert_eq(why(g.verify(from(NOW + 60)?)), "taken")
+  assert_eq(why(g.verify(from(NOW + 61)?)), "not_yet")
+  assert_eq(why(g.require_not_before().verify(from(NOW)?)), "taken")
+  assert_eq(why(g.require_not_before().verify(made("\{\"exp\":9999999999\}")?)), "not_yet")
+
+  let at_time = fn(at: Int) -> String! {
+    made("\{\"exp\":9999999999,\"iat\":{at}\}")
+  }
+  assert_eq(why(g.verify(at_time(NOW + 61)?)), "future")
+  assert_eq(why(g.ignore_issued_at().verify(at_time(NOW + 61)?)), "taken")
+  assert_eq(why(g.max_age(600).verify(at_time(NOW - 660)?)), "taken")
+  assert_eq(why(g.max_age(600).verify(at_time(NOW - 661)?)), "too_old")
+  assert_eq(why(g.max_age(600).verify(made("\{\"exp\":9999999999\}")?)), "too_old")
+}
+
+fn test_names() -> ! {
+  let g = jwt.guard(key()?).without_expiry()
+  let token = made("\{\"iss\":\"https://shop.example\",\"sub\":\"ana\"\}")
+  assert_eq(why(g.issuer("https://shop.example").verify(token)), "taken")
+  assert_eq(why(g.issuer("https://shop.example/").verify(token)), "issuer")
+  assert_eq(why(g.issuer("a").issuer("https://shop.example").verify(token)), "taken")
+  assert_eq(why(g.issuer("a").verify(made("\{\}")?)), "issuer")
+
+  // A setting left empty lets nobody in.
+  assert_eq(why(g.issuer("").verify(made("\{\}")?)), "issuer")
+  assert_eq(why(g.subject("").verify(made("\{\}")?)), "subject")
+  assert_eq(why(g.subject("ana").verify(token)), "taken")
+  assert_eq(why(g.subject("luc").verify(token)), "subject")
+  assert_eq(why(g.claim("sub", "ana").verify(token)), "taken")
+  assert_eq(why(g.claim("sub", 5).verify(token)), "claim")
+  assert_eq(why(g.claim("client_id", "shop").verify(token)), "claim")
+}
+
+fn test_audiences() -> ! {
+  let g = jwt.guard(key()?).without_expiry()
+  let one = made("\{\"aud\":\"shop\"\}")
+  let two = made("\{\"aud\":[\"shop\",\"mail\"]\}")
+  let nobody = made("\{\}")
+
+  // A token for somebody isn't for you until you say who you are.
+  assert_eq(message(g.verify(one)), "jwt: the token is for \"shop\": say who you are with audience(...)")
+  assert_eq(why(g.ignore_audience().verify(one)), "taken")
+  assert_eq(why(g.audience("shop").verify(one)), "taken")
+  assert_eq(why(g.audience("mail").verify(two)), "taken")
+  assert_eq(why(g.audience("Shop").verify(one)), "audience")
+  assert_eq(why(g.audience("shop").verify(nobody)), "audience")
+  assert_eq(why(g.audience("x").audience("shop").verify(one)), "taken")
+
+  let both = g.audience("shop").audience("mail").all_audiences()
+  assert_eq(why(both.verify(two)), "taken")
+  assert_eq(message(both.verify(one)), "jwt: the token is for \"shop\", not for shop and mail")
+}
+
+fn test_types() -> ! {
+  let g = jwt.guard(key()?).without_expiry()
+  let typed = fn(name: String) -> String! {
+    jwt.payload("\{\}".to_bytes()).typ(name).sign(key()?)
+  }
+  assert_eq(why(g.verify(typed("")?)), "taken")
+  assert_eq(why(g.verify(typed("jwt")?)), "taken")
+  assert_eq(why(g.verify(typed("application/at+jwt")?)), "taken")
+  assert_eq(why(g.verify(typed("logout+jwt")?)), "type")
+  let access = g.typ("at+jwt")
+  assert_eq(why(access.verify(typed("AT+JWT")?)), "taken")
+  assert_eq(why(access.verify(typed("JWT")?)), "type")
+  assert_eq(why(access.verify(typed("")?)), "type")
+  assert_eq(why(access.typ("JWT").verify(typed("JWT")?)), "taken")
+}
+
+fn test_scopes() -> ! {
+  let g = jwt.guard(key()?).without_expiry()
+  let token = made("\{\"scope\":\"orders:read  orders:write\",\"scp\":[\"mail\",5]\}")
+  assert_eq(g.verify(token).scopes(), ["orders:read", "orders:write", "mail"])
+  assert_eq(why(g.scope("orders:read").scope("mail").verify(token)), "taken")
+  match g.scope("orders").verify(token) {
+    ok(_) -> assert(false)
+    err(e) -> match e.kind {
+      Forbidden -> assert_eq(e.fields["reason"] ?? "", "scope")
+      _ -> assert(false)
+    }
+  }
+}
+
+fn test_a_check_of_your_own() -> ! {
+  let taken_back = ["t-1", "t-2"]
+  let g = jwt.guard(key()?).check(fn(t) -> ! {
+    if taken_back.contains(t.id) {
+      return Unauthorized("signed out", {"reason": "signed_out"})
+    }
+  })
+  assert_eq(why(g.verify(jwt.claims({"a": 1}).id("t-3").sign(key()?)?)), "taken")
+  assert_eq(why(g.verify(jwt.claims({"a": 1}).id("t-2").sign(key()?)?)), "signed_out")
+}
+
+fn test_claims_that_do_not_fit_the_type() -> ! {
+  let read: Session! = jwt.read(jwt.sign({"city": "Laval"}, key()?), key()?)
+  match read {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "claims")
+  }
+  assert_eq(jwt.Token().text("a"), "")
+}
+
+fn test_unverified_says_what_a_token_says() -> ! {
+  let token = jwt.claims({"a": 1}).issuer("https://shop.example").sign(jwt.generate("EdDSA").named("k1"))
+  let t = jwt.unverified(token)
+  assert_eq([t.issuer, t.key_id, t.algorithm, t.kind], ["https://shop.example", "k1", "EdDSA", "JWT"])
+  assert_eq(why(jwt.unverified("a.b.c")), "malformed")
+  jwt.guard(key()?).ready()
+}
+
+// The header may call Ed25519's algorithm by its newer name (RFC 9864).
+fn test_the_newer_name_of_eddsa() -> ! {
+  let k = jwt.generate("EdDSA")
+  let start = "{base64.url_encode("\{\"alg\":\"Ed25519\"\}".to_bytes())}.{base64.url_encode("\{\"exp\":9999999999\}".to_bytes())}"
+  let token = "{start}.{base64.url_encode(k.sign(start.to_bytes())?)}"
+  assert_eq(jwt.guard(k).verify(token).algorithm, "Ed25519")
+}
+
+fn test_base64url_is_read_the_same_as_std_does() {
+  for n in 0..300 {
+    let bytes = crypto.random_bytes(n)
+    assert_eq((jwt.decoded(base64.url_encode(bytes)) ?? "none".to_bytes()).hex(), bytes.hex())
+  }
+
+  // One wrong letter anywhere, in every length of the end.
+  for good in ["QUJD", "QUJDRA", "QUJDREU"] {
+    for bad in ["+", "/", "=", " ", "\n", ".", "\0", "é"] {
+      for i in 0..good.len() {
+        let text = good.slice(0, i) + bad + good.slice(i + 1, good.len())
+        assert_eq((jwt.decoded(text) ?? "none".to_bytes()).to_string() ?? "", "none")
+      }
+    }
+  }
+  for text in ["Q", "QR", "QUJDQ", "QUJDREV"] {
+    assert_eq((jwt.decoded(text) ?? "none".to_bytes()).to_string() ?? "", "none")
+  }
+}
