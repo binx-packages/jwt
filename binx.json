@@ -1,0 +1,8 @@
+{
+  "name": "jwt",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "jsonvalue": "github.com/binx-packages/jsonvalue@main",
+    "x509": "github.com/binx-packages/x509@main"
+  }
+}

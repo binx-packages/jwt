@@ -1,0 +1,3211 @@
+/*
+  jwt: JSON Web Tokens (RFC 7519), made and checked.
+
+    import jwt
+
+    let key = jwt.hs256(secret)
+
+    // At sign-in:
+    let token = jwt.sign(Session(user: 42), key)
+
+    // At each request:
+    let session: Session = jwt.read(token, key)
+
+  A key knows its one algorithm, and a token must be signed with exactly
+  that one: what the token's own header says never decides. There is no
+  "none". A token must expire, and one made for somebody else (`aud`) is
+  refused, unless you say otherwise.
+
+  Contents:
+    - failures
+    - keys
+    - JSON Web Keys
+    - several keys: KeySet
+    - making tokens: Claims
+    - a token that was checked: Token
+    - checking tokens: Guard
+    - web requests
+    - keys from an address: remote and discover
+    - other messages: JWS
+    - encryption: JWE
+    - small helpers
+
+  Signatures, MACs and encryption are std/crypto's. Keys in PEM are read by
+  the x509 package. This package does no arithmetic on keys.
+*/
+
+import base64
+import crypto
+import http
+import json
+import jsonvalue
+import time
+import x509
+
+// ================================================================ failures
+
+/*
+  Every refused token is `Unauthorized` (`Forbidden` for a missing scope),
+  with the check that failed, for programs, in the field "reason":
+
+    malformed, too_large, algorithm, critical, key, signature, decrypt,
+    type, expired, no_expiry, not_yet, future, too_old, issuer, audience,
+    subject, claim, claims, scope, missing
+
+  A wrong key or setting is `Invalid`, with "key" or "settings". When the
+  keys of another server can't be had, it's `Unavailable`, with "keys".
+*/
+private fn refuse(reason: String, what: String) -> ! {
+  return Unauthorized("jwt: {what}", {"reason": reason})
+}
+
+private fn bad_key(what: String) -> ! {
+  return Invalid("jwt: {what}", {"reason": "key"})
+}
+
+private fn bad_setting(what: String) -> ! {
+  return Invalid("jwt: {what}", {"reason": "settings"})
+}
+
+private fn no_keys(what: String) -> ! {
+  return Unavailable("jwt: {what}", {"reason": "keys"})
+}
+
+// Text from outside for a message: in quotes, on one line, and not long.
+private fn shown(text: String) -> String {
+  if text.len() <= 100 {
+    return quoted(text)
+  }
+  "{quoted((text.to_bytes().slice(0, 100).to_string() ?? "?"))} (cut)"
+}
+
+// ================================================================ keys
+
+// Every algorithm a key can have.
+let ALGORITHMS = [
+  "HS256",
+  "HS384",
+  "HS512",
+  "RS256",
+  "RS384",
+  "RS512",
+  "PS256",
+  "PS384",
+  "PS512",
+  "ES256",
+  "ES384",
+  "ES512",
+  "EdDSA"
+]
+
+// The ones with a public key: all but HMAC.
+let PUBLIC_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+
+// The smallest RSA key taken, in bits, and the largest.
+let MIN_RSA = 2048
+let MAX_RSA = 8192
+
+// What `weak_key` still refuses below.
+let MIN_WEAK_RSA = 1024
+
+/*
+  Where a guard finds the key that signed a token. `Key`, `KeySet` and
+  `Remote` are three; yours can read a database.
+*/
+interface Keys {
+  // The keys that may have signed a token whose header says this `alg` and
+  // this `kid` ("" when it has none). Each must be for exactly `alg`. An
+  // empty list when there's none; a failure when it can't be known now.
+  fn matching(self, alg: String, kid: String) -> List[Key]!
+
+  // Gets the keys now, to know at start whether it works.
+  fn ready(self) -> ! {
+  }
+}
+
+/*
+  A key and its one algorithm. Make it with `hs256`, `rs256`, `es256`,
+  `eddsa`..., `key`, `jwk` or `generate`, not by hand. One made from a
+  private key signs and checks; one made from a public key only checks.
+*/
+type Key implements Keys {
+  algorithm: String
+
+  // The key's name, which a token carries as `kid`. "" for none.
+  id: String = ""
+
+  // The secret of HMAC, or the seed of Ed25519.
+  #[Sensitive]
+  secret: Bytes = "".to_bytes()
+
+  public_key: x509.PublicKey = x509.PublicKey()
+  public_text: String = ""
+
+  #[Sensitive]
+  private_text: String = ""
+
+  // For a key kept elsewhere: what asks it for a signature.
+  signer: List[fn(Bytes) -> Bytes!] = []
+
+  // The same key with a name.
+  fn named(self, id: String) -> Key {
+    var k = self
+    k.id = id
+    k
+  }
+
+  // Whether it's a shared secret, not a pair of keys.
+  fn is_secret(self) -> Bool {
+    self.algorithm.starts_with("HS")
+  }
+
+  fn can_sign(self) -> Bool {
+    self.secret.len() > 0 or self.private_text != "" or self.signer.len() > 0
+  }
+
+  // Only the public half: what may be given to anyone. Invalid for a
+  // shared secret, which has none.
+  fn public(self) -> Key! {
+    if self.is_secret() {
+      bad_key("an {self.algorithm} key is a shared secret: it has no public half")?
+    }
+    Key(algorithm: self.algorithm, id: self.id, public_key: self.public_key, public_text: self.public_text)
+  }
+
+  // "-----BEGIN PUBLIC KEY-----". Invalid for a shared secret.
+  fn pem(self) -> String! {
+    self.public().public_text
+  }
+
+  // "-----BEGIN PRIVATE KEY-----": keep it secret. Invalid without one.
+  fn private_pem(self) -> String! {
+    if self.is_secret() or self.signer.len() > 0 or not self.can_sign() {
+      bad_key("this {self.algorithm} key has no private key to write")?
+    }
+    x509.private_key_pem(self.private_text).pem()
+  }
+
+  // The signature of `data`, in the form tokens carry.
+  fn sign(self, data: Bytes) -> Bytes! {
+    if not self.can_sign() {
+      bad_key("this {self.algorithm} key is a public one: it checks tokens, and only the private key signs them")?
+    }
+    if self.signer.len() > 0 {
+      return self.sign_elsewhere(data)
+    }
+
+    match self.algorithm {
+      "HS256" -> crypto.hmac_sha256(self.secret, data)
+      "HS384" -> crypto.hmac_sha384(self.secret, data)
+      "HS512" -> crypto.hmac_sha512(self.secret, data)
+      "ES256" -> crypto.p256_sign(self.private_text, data)
+      "ES384" -> crypto.p384_sign(self.private_text, data)
+      "ES512" -> crypto.p521_sign(self.private_text, data)
+      "EdDSA" -> crypto.ed25519_sign(self.secret, data)
+      _ -> if self.algorithm.starts_with("PS") {
+        crypto.rsa_pss_sign(self.private_text, data, hash_of(self.algorithm))
+      } else {
+        crypto.rsa_sign_with(self.private_text, data, hash_of(self.algorithm))
+      }
+    }
+  }
+
+  // A signature from the function of `signed_by`. Services for keys give
+  // ECDSA in DER, which is turned into the form tokens carry. It's checked:
+  // a token nobody can read would be found out much later.
+  private fn sign_elsewhere(self, data: Bytes) -> Bytes! {
+    let ask = self.signer[0]
+    var signature = ask(data)
+    let half = half_of(self.algorithm)
+    if half > 0 and signature.len() != 2 * half {
+      signature = x509.ecdsa_raw_of(signature, half) ?? signature
+    }
+    if not self.verify(data, signature) {
+      bad_key("the signature made elsewhere doesn't fit the public key: another key, another algorithm, or the data was hashed twice")?
+    }
+    signature
+  }
+
+  // Whether `signature` signs `data`. Never a failure: anything malformed
+  // is `false`.
+  fn verify(self, data: Bytes, signature: Bytes) -> Bool {
+    if self.is_secret() {
+      // An empty secret would let anybody sign.
+      return self.secret.len() > 0 and crypto.equal(self.mac(data), signature)
+    }
+    match self.algorithm {
+      "ES256" -> crypto.p256_verify(self.public_text, data, signature)
+      "ES384" -> crypto.p384_verify(self.public_text, data, signature)
+      "ES512" -> crypto.p521_verify(self.public_text, data, signature)
+      "EdDSA" -> self.public_key.kind == "ed25519" and self.public_key.verify(data, signature)
+      _ -> if self.algorithm.starts_with("PS") {
+        crypto.rsa_pss_verify(self.public_text, data, signature, hash_of(self.algorithm))
+      } else {
+        crypto.rsa_verify_with(self.public_text, data, signature, hash_of(self.algorithm))
+      }
+    }
+  }
+
+  private fn mac(self, data: Bytes) -> Bytes {
+    match self.algorithm {
+      "HS256" -> crypto.hmac_sha256(self.secret, data)
+      "HS384" -> crypto.hmac_sha384(self.secret, data)
+      _ -> crypto.hmac_sha512(self.secret, data)
+    }
+  }
+
+  // One key is used whatever `kid` says: the signature settles it.
+  fn matching(self, alg: String, _kid: String) -> List[Key] {
+    if same_algorithm(alg, self.algorithm) {
+      return [self]
+    }
+    []
+  }
+
+  /*
+    The key's thumbprint (RFC 7638): 43 letters that are the same for the
+    same key everywhere, so a good name for it.
+  */
+  fn thumbprint(self) -> String! {
+    let m = members(self)
+    let text = match kty_of(self) {
+      "oct" -> "\{\"k\":\"{base64.url_encode(self.secret)}\",\"kty\":\"oct\"\}"
+      "RSA" -> "\{\"e\":\"{m.e}\",\"kty\":\"RSA\",\"n\":\"{m.n}\"\}"
+      "EC" -> "\{\"crv\":\"{m.crv}\",\"kty\":\"EC\",\"x\":\"{m.x}\",\"y\":\"{m.y}\"\}"
+      _ -> "\{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"{m.x}\"\}"
+    }
+    base64.url_encode(crypto.sha256(text.to_bytes()))
+  }
+
+  // The public half as a JSON Web Key (RFC 7517). Invalid for a shared
+  // secret.
+  fn jwk(self) -> String! {
+    self.public()
+    write_jwk(self, false)
+  }
+
+  // The whole key as a JSON Web Key, the secret part included: keep it
+  // secret. Invalid when there's no secret part.
+  fn private_jwk(self) -> String! {
+    if not self.is_secret() {
+      self.private_pem()?
+    }
+    write_jwk(self, true)
+  }
+}
+
+// HMAC with SHA-256: one secret, of 32 bytes or more, for who signs and
+// who checks. For your own site, where both are the same program.
+fn hs256(secret_text: String) -> Key! {
+  key("HS256", secret_text)
+}
+
+// HMAC with SHA-384: a secret of 48 bytes or more.
+fn hs384(secret_text: String) -> Key! {
+  key("HS384", secret_text)
+}
+
+// HMAC with SHA-512: a secret of 64 bytes or more.
+fn hs512(secret_text: String) -> Key! {
+  key("HS512", secret_text)
+}
+
+// RSA (PKCS#1 v1.5) with SHA-256, from a key in PEM: a private key, a
+// public one, or a certificate. What most sign-in services use.
+fn rs256(pem: String) -> Key! {
+  key("RS256", pem)
+}
+
+fn rs384(pem: String) -> Key! {
+  key("RS384", pem)
+}
+
+fn rs512(pem: String) -> Key! {
+  key("RS512", pem)
+}
+
+// RSA-PSS with SHA-256: RSA's newer form.
+fn ps256(pem: String) -> Key! {
+  key("PS256", pem)
+}
+
+fn ps384(pem: String) -> Key! {
+  key("PS384", pem)
+}
+
+fn ps512(pem: String) -> Key! {
+  key("PS512", pem)
+}
+
+// ECDSA on P-256 with SHA-256: short signatures, and known everywhere.
+fn es256(pem: String) -> Key! {
+  key("ES256", pem)
+}
+
+// ECDSA on P-384 with SHA-384.
+fn es384(pem: String) -> Key! {
+  key("ES384", pem)
+}
+
+// ECDSA on P-521 with SHA-512.
+fn es512(pem: String) -> Key! {
+  key("ES512", pem)
+}
+
+// Ed25519: the best choice when both sides are yours.
+fn eddsa(pem: String) -> Key! {
+  key("EdDSA", pem)
+}
+
+/*
+  A key for the algorithm with this name, from text: the secret for HMAC;
+  PEM for the others (a private key, a public one or a certificate), or a
+  JSON Web Key.
+*/
+fn key(algorithm: String, text: String) -> Key! {
+  read_key(algorithm, text, false)
+}
+
+/*
+  `key` without the least sizes: an HMAC secret of any length but empty, and
+  RSA from 1024 bits. Short keys can be guessed, and whoever guesses yours
+  makes tokens for anyone. Only for someone else's system that can't change.
+*/
+fn weak_key(algorithm: String, text: String) -> Key! {
+  read_key(algorithm, text, true)
+}
+
+// An HMAC key from bytes: `jwt.secret("HS256", crypto.random_bytes(32))`.
+fn secret(algorithm: String, data: Bytes) -> Key! {
+  secret_key(algorithm, data, false)
+}
+
+/*
+  A new key, from the system's secure random generator. Pairs of keys are
+  named after their thumbprint. An RSA key has 2048 bits, and takes about
+  0.1 s; for a larger one, `jwt.key("RS256", crypto.rsa_generate(4096))`.
+*/
+fn generate(algorithm: String) -> Key! {
+  known(algorithm)
+  let made = match algorithm {
+    "HS256" -> return secret(algorithm, crypto.random_bytes(32))
+    "HS384" -> return secret(algorithm, crypto.random_bytes(48))
+    "HS512" -> return secret(algorithm, crypto.random_bytes(64))
+    "ES256" -> x509.generate_p256()
+    "ES384" -> x509.generate_p384()
+    "ES512" -> x509.generate_p521()
+    "EdDSA" -> x509.generate_ed25519()
+    _ -> x509.generate_rsa(MIN_RSA)
+  }
+  let k = private_key(algorithm, made, false)
+  k.named(k.thumbprint()?)
+}
+
+/*
+  A key that signs somewhere else: AWS KMS, Google Cloud KMS, a hardware
+  module. `public_pem` is its public key, and `sign` asks for the signature
+  of the bytes it's given.
+*/
+fn signed_by(algorithm: String, public_pem: String, sign: fn(Bytes) -> Bytes!) -> Key! {
+  var k = key(algorithm, public_pem).public()
+  k.signer = [sign]
+  k
+}
+
+private fn known(algorithm: String) -> ! {
+  if not ALGORITHMS.contains(algorithm) {
+    let extra = if algorithm.lower() == "none" { ": a token without a signature proves nothing" } else { "" }
+    bad_key("there's no algorithm {shown(algorithm)} here{extra}. There are {ALGORITHMS.join(", ")}")?
+  }
+}
+
+private fn read_key(algorithm: String, text: String, weak: Bool) -> Key! {
+  known(algorithm)
+  if looks_like_jwk(text) {
+    return read_jwk(text, algorithm, "", weak)
+  }
+  if algorithm.starts_with("HS") {
+    return secret_key(algorithm, text.to_bytes(), weak)
+  }
+
+  if text.contains("PRIVATE KEY-----") {
+    return private_key(algorithm, private_from(text)?, weak)
+  }
+  public_key_for(algorithm, public_from(text)?, weak)
+}
+
+// A private key from PEM, with x509's failures as this package's.
+private fn private_from(text: String) -> x509.PrivateKey! {
+  x509.private_key_pem(text) catch e {
+    return Invalid("jwt: the private key can't be read: {e.message}", {"reason": "key"})
+  }
+}
+
+// A public key from PEM: the key itself, or the one in a certificate.
+private fn public_from(text: String) -> x509.PublicKey! {
+  if text.contains("-----BEGIN CERTIFICATE-----") {
+    let certificate = x509.parse_pem(text) catch e {
+      return Invalid("jwt: the certificate can't be read: {e.message}", {"reason": "key"})
+    }
+    return certificate.public_key
+  }
+  x509.public_key_pem(text) catch e {
+    return Invalid("jwt: the public key can't be read: {e.message}", {"reason": "key"})
+  }
+}
+
+private fn looks_like_jwk(text: String) -> Bool {
+  text.trim().starts_with("\{") and text.contains("\"kty\"")
+}
+
+/*
+  An HMAC key. A public key is refused: a program that checks RS256 tokens
+  and is told "HS256" by the token would take its own public key, which
+  everybody has, for the secret (CVE-2015-9235).
+*/
+private fn secret_key(algorithm: String, data: Bytes, weak: Bool) -> Key! {
+  known(algorithm)
+  if not algorithm.starts_with("HS") {
+    bad_key("{algorithm} takes a key in PEM, not a secret")?
+  }
+  let least = match algorithm {
+    "HS256" -> 32
+    "HS384" -> 48
+    _ -> 64
+  }
+
+  let text = data.to_string() ?? ""
+  if text.contains("-----BEGIN ") or text.starts_with("ssh-") or is_public_der(data) {
+    bad_key("that's a public or private key, not a secret for {algorithm}: use the function of its own algorithm, like jwt.rs256")?
+  }
+  if data.len() == 0 {
+    bad_key("the secret is empty")?
+  }
+  if data.len() < least and not weak {
+    bad_key("the secret has {data.len()} bytes, and {algorithm} needs {least} or more: anyone could try short ones until one fits. Make one with `openssl rand -base64 {least}`")?
+  }
+  Key(algorithm: algorithm, secret: data)
+}
+
+private fn is_public_der(data: Bytes) -> Bool {
+  match x509.public_key(data) {
+    ok(_) -> true
+    err(_) -> false
+  }
+}
+
+private fn private_key(algorithm: String, p: x509.PrivateKey, weak: Bool) -> Key! {
+  var k = public_key_for(algorithm, p.public_key()?, weak)
+
+  // For elliptic curves the older form, which has the public key inside:
+  // without it, it's worked out at every signature (eight times slower).
+  k.private_text = p.kind == "p256" or p.kind == "p384" or p.kind == "p521" ? p.old_pem()? : p.pem()
+  if p.kind == "ed25519" {
+    k.secret = p.der.slice(p.der.len() - 32, p.der.len())
+  }
+  k
+}
+
+private fn public_key_for(algorithm: String, p: x509.PublicKey, weak: Bool) -> Key! {
+  let kind = match algorithm {
+    "ES256" -> "p256"
+    "ES384" -> "p384"
+    "ES512" -> "p521"
+    "EdDSA" -> "ed25519"
+    _ -> "rsa"
+  }
+  if p.kind != kind {
+    bad_key("{algorithm} needs {kind_name(kind)} key, and this one is {p.text()}")?
+  }
+  if kind == "rsa" {
+    check_rsa(p, weak)
+  }
+  Key(algorithm: algorithm, public_key: p, public_text: p.pem())
+}
+
+private fn kind_name(kind: String) -> String {
+  match kind {
+    "rsa" -> "an RSA"
+    "p256" -> "a P-256"
+    "p384" -> "a P-384"
+    "p521" -> "a P-521"
+    _ -> "an Ed25519"
+  }
+}
+
+private fn check_rsa(p: x509.PublicKey, weak: Bool) -> ! {
+  let least = if weak { MIN_WEAK_RSA } else { MIN_RSA }
+  if p.bits < least or p.bits > MAX_RSA {
+    bad_key("the RSA key has {p.bits} bits: it needs {least} to {MAX_RSA}")?
+  }
+  if is_roca(rsa_numbers(p)?[0]) {
+    bad_key("the RSA key was made by a chip whose keys can be broken (ROCA, CVE-2017-15361): make another one")?
+  }
+}
+
+// The modulus and the exponent, without zeros in front.
+private fn rsa_numbers(p: x509.PublicKey) -> List[Bytes]! {
+  let items = x509.der_items(x509.der(p.key).content)
+  [without_zeros(items[0].content), without_zeros(items[1].content)]
+}
+
+// Small primes that show it: the modulus of such a key is, for each, one
+// of the few remainders that 65537 multiplied by itself gives.
+let ROCA_PRIMES = [11, 13, 17, 19, 37, 53, 61, 71, 73, 79, 97, 103, 107, 109, 127, 151, 157]
+
+private fn is_roca(modulus: Bytes) -> Bool {
+  for p in ROCA_PRIMES {
+    var rest = 0
+    for i in 0..modulus.len() {
+      rest = (rest * 256 + modulus.byte(i)) % p
+    }
+
+    var power = 65537 % p
+    var found = power == rest
+    while power != 1 and not found {
+      power = power * 65537 % p
+      found = power == rest
+    }
+    if not found {
+      return false
+    }
+  }
+  true
+}
+
+private fn hash_of(algorithm: String) -> crypto.Hash {
+  if algorithm.ends_with("256") {
+    return crypto.Sha256
+  }
+  algorithm.ends_with("384") ? crypto.Sha384 : crypto.Sha512
+}
+
+// The size of r and of s in an ECDSA signature; 0 for the others.
+private fn half_of(algorithm: String) -> Int {
+  match algorithm {
+    "ES256" -> 32
+    "ES384" -> 48
+    "ES512" -> 66
+    _ -> 0
+  }
+}
+
+// RFC 9864 calls Ed25519's algorithm by its own name, older programs EdDSA.
+private fn same_algorithm(said: String, algorithm: String) -> Bool {
+  said == algorithm or algorithm == "EdDSA" and said == "Ed25519"
+}
+
+// ================================================================ JSON Web Keys
+
+// A JSON Web Key as JSON holds it.
+private type RawJwk {
+  kty: String
+  alg: String?
+  kid: String?
+  use: String?
+  key_ops: List[String]?
+  crv: String?
+  x: String?
+  y: String?
+  n: String?
+  e: String?
+  d: String?
+  p: String?
+  q: String?
+  dp: String?
+  dq: String?
+  qi: String?
+  oth: List[Map[String, String]]?
+  k: String?
+  x5c: List[String]?
+}
+
+/*
+  A key from a JSON Web Key (RFC 7517), private or public. Its algorithm is
+  what "alg" says, or the only one its curve has. An RSA key or a secret
+  without "alg" could be for several: say which with `jwt.key("PS256", text)`.
+*/
+fn jwk(text: String) -> Key! {
+  read_jwk(text, "", "", false)
+}
+
+// `wanted`: the algorithm it must be for, "" for the one it says. `rsa`:
+// the algorithm of an RSA key that doesn't say, "" to refuse it.
+private fn read_jwk(text: String, wanted: String, rsa: String, weak: Bool) -> Key! {
+  let read: RawJwk? = json.decode(text)
+  let j = match read {
+    some(j) -> j
+    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": "key"})
+  }
+  if (j.use ?? "sig") != "sig" {
+    bad_key("the key is for {shown(j.use ?? "")}, not for signing (\"use\")")?
+  }
+  let ops = j.key_ops ?? ["verify"]
+  if not ops.contains("verify") and not ops.contains("sign") {
+    bad_key("the key isn't for signing or checking (\"key_ops\")")?
+  }
+
+  let algorithm = jwk_algorithm(j, wanted, rsa)
+  let k = match j.kty {
+    "oct" -> secret_key(algorithm, unpack(j.k ?? "") ?? "".to_bytes(), weak)
+    "RSA" -> rsa_from(algorithm, j, weak)
+    "EC" -> curve_from(algorithm, j)
+    _ -> ed25519_from(algorithm, j)
+  }
+  check_certificate(k, j.x5c ?? [])
+  k.named(j.kid ?? "")
+}
+
+private fn jwk_algorithm(j: RawJwk, wanted: String, rsa: String) -> String! {
+  let curve = j.crv ?? ""
+  let family = match "{j.kty} {curve}" {
+    "EC P-256" -> ["ES256"]
+    "EC P-384" -> ["ES384"]
+    "EC P-521" -> ["ES512"]
+    "OKP Ed25519" -> ["EdDSA"]
+    "RSA " -> ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]
+    "oct " -> ["HS256", "HS384", "HS512"]
+    _ -> []
+  }
+  if family.len() == 0 {
+    bad_key("keys of the kind {shown("{j.kty} {curve}".trim())} can't be used")?
+  }
+
+  var says = j.alg ?? ""
+  if says == "Ed25519" {
+    says = "EdDSA"
+  }
+  if says == "" {
+    says = if wanted != "" { wanted } else if family.len() == 1 { family[0] } else if j.kty == "RSA" { rsa } else { "" }
+  }
+  if says == "" {
+    bad_key("the key doesn't say its algorithm (\"alg\"): say it, like jwt.key(\"{family[0]}\", text)")?
+  }
+  if not family.contains(says) or wanted != "" and says != wanted {
+    let need = if wanted != "" { wanted } else { family.join(", ") }
+    bad_key("the key says it's for {shown(says)}, and needs to be for {need}")?
+  }
+  says
+}
+
+private fn part(text: String?, name: String) -> Bytes! {
+  let b = unpack(text ?? "") ?? "".to_bytes()
+  if b.len() == 0 {
+    bad_key("\"{name}\" is missing from the key, or isn't base64url")?
+  }
+  b
+}
+
+private fn rsa_from(algorithm: String, j: RawJwk, weak: Bool) -> Key! {
+  let n = part(j.n, "n")
+  let e = part(j.e, "e")
+  if (j.d ?? "") == "" {
+    let pem = x509.pem("RSA PUBLIC KEY", sequence([integer(n), integer(e)]))
+    return public_key_for(algorithm, public_from(pem)?, weak)
+  }
+
+  if (j.oth ?? []).len() > 0 {
+    bad_key("RSA keys with more than two primes can't be used")?
+  }
+  if (j.p ?? "") == "" {
+    bad_key("the private RSA key has no \"p\", \"q\", \"dp\", \"dq\" and \"qi\": write it with them, or as PEM")?
+  }
+  var parts = [integer(Bytes.from_list([0]) ?? n), integer(n), integer(e), integer(part(j.d, "d")?)]
+  parts.push(integer(part(j.p, "p")?))
+  parts.push(integer(part(j.q, "q")?))
+  parts.push(integer(part(j.dp, "dp")?))
+  parts.push(integer(part(j.dq, "dq")?))
+  parts.push(integer(part(j.qi, "qi")?))
+  private_key(algorithm, private_from(x509.pem("RSA PRIVATE KEY", sequence(parts)))?, weak)
+}
+
+private fn curve_from(algorithm: String, j: RawJwk) -> Key! {
+  // std/crypto reads these: the size of the numbers, the point on its
+  // curve, and "d" as the private key of that very point.
+  let text = json.encode(CurveJwk("EC", j.crv ?? "", j.x ?? "", j.y ?? "", j.d))
+  if not is_strict(j.x ?? "") or not is_strict(j.y ?? "") or not is_strict(j.d ?? "") {
+    bad_key("a part of the key isn't base64url")?
+  }
+  let read: String! = match algorithm {
+    "ES256" -> crypto.p256_from_jwk(text)
+    "ES384" -> crypto.p384_from_jwk(text)
+    _ -> crypto.p521_from_jwk(text)
+  }
+  let pem = read catch e {
+    return Invalid("jwt: the key can't be read: {e.message}", {"reason": "key"})
+  }
+  read_key(algorithm, pem, false)
+}
+
+private type CurveJwk {
+  kty: String
+  crv: String
+  x: String
+  y: String
+  d: String?
+}
+
+private fn ed25519_from(algorithm: String, j: RawJwk) -> Key! {
+  let x = part(j.x, "x")
+  if x.len() != 32 {
+    bad_key("\"x\" must be 32 bytes, in base64url")?
+  }
+  if (j.d ?? "") == "" {
+    // SubjectPublicKeyInfo: Ed25519's identifier, 1.3.101.112, and the key.
+    let id = x509.write_der(0x30, x509.write_oid("1.3.101.112")?)
+    let bits = x509.write_der(0x03, one_byte(0) + x)
+    return public_key_for(algorithm, public_from(x509.pem("PUBLIC KEY", sequence([id, bits])))?, false)
+  }
+
+  let seed = part(j.d, "d")
+  if seed.len() != 32 {
+    bad_key("\"d\" must be 32 bytes, in base64url")?
+  }
+  let k = private_key(algorithm, x509.ed25519_key(seed)?, false)
+  if k.public_key.key != x {
+    bad_key("\"d\" isn't the private key of \"x\"")?
+  }
+  k
+}
+
+// "x5c" holds certificates for the key: the first must be for this very key
+// (RFC 7517, 4.7). They're not needed to use it.
+private fn check_certificate(k: Key, chain: List[String]) -> ! {
+  match chain.first() {
+    some(text) -> {
+      let of = public_from(x509.pem("CERTIFICATE", base64.decode(text) ?? "?".to_bytes()))
+      if not of.same(k.public_key) {
+        bad_key("the certificate in \"x5c\" is for another key")?
+      }
+    }
+    none -> {}
+  }
+}
+
+// The parts of a key as base64url, as a JSON Web Key holds them. The
+// private one is `d` alone: `write_jwk` adds RSA's others.
+private type Members {
+  crv: String = ""
+  x: String = ""
+  y: String = ""
+  n: String = ""
+  e: String = ""
+}
+
+private fn members(k: Key) -> Members! {
+  let point = k.public_key.key
+  match k.algorithm {
+    "ES256" -> on_curve("P-256", point, 32)
+    "ES384" -> on_curve("P-384", point, 48)
+    "ES512" -> on_curve("P-521", point, 66)
+    "EdDSA" -> Members(crv: "Ed25519", x: base64.url_encode(point))
+    _ -> if k.is_secret() {
+      Members()
+    } else {
+      let numbers = rsa_numbers(k.public_key)
+      Members(n: base64.url_encode(numbers[0]), e: base64.url_encode(numbers[1]))
+    }
+  }
+}
+
+// "oct", "RSA", "EC" or "OKP": the kind of key, as a JSON Web Key says it.
+private fn kty_of(k: Key) -> String {
+  match k.algorithm.slice(0, 2) {
+    "HS" -> "oct"
+    "ES" -> "EC"
+    "Ed" -> "OKP"
+    _ -> "RSA"
+  }
+}
+
+private fn on_curve(name: String, point: Bytes, size: Int) -> Members {
+  let x = base64.url_encode(point.slice(1, 1 + size))
+  Members(crv: name, x: x, y: base64.url_encode(point.slice(1 + size, 1 + 2 * size)))
+}
+
+private fn write_jwk(k: Key, whole: Bool) -> String! {
+  let m = members(k)
+  var out = jsonvalue.object().string("kty", kty_of(k))
+  if k.id != "" {
+    out = out.string("kid", k.id)
+  }
+  out = out.string("use", "sig").string("alg", k.algorithm)
+
+  let parts = [["crv", m.crv], ["x", m.x], ["y", m.y], ["n", m.n], ["e", m.e]]
+  for p in parts {
+    if p[1] != "" {
+      out = out.string(p[0], p[1])
+    }
+  }
+  if whole {
+    for p in private_members(k)? {
+      out = out.string(p[0], p[1])
+    }
+  }
+  out.done().encode()
+}
+
+// The secret parts of a key, by name.
+private fn private_members(k: Key) -> List[List[String]]! {
+  match kty_of(k) {
+    "oct" -> [["k", base64.url_encode(k.secret)]]
+    "OKP" -> [["d", base64.url_encode(k.secret)]]
+    "EC" -> {
+      let text = match k.algorithm {
+        "ES256" -> crypto.p256_to_jwk(k.private_text)
+        "ES384" -> crypto.p384_to_jwk(k.private_text)
+        _ -> crypto.p521_to_jwk(k.private_text)
+      }
+      let written: CurveJwk? = json.decode(text)
+      [["d", (written ?? CurveJwk("", "", "", "", none)).d ?? ""]]
+    }
+    _ -> {
+      // PKCS#1: 0, n, e, d, p, q, dp, dq, qi.
+      let old = x509.private_key_pem(k.private_text).old_pem()
+      let numbers = x509.der_items(x509.der(x509.pem_blocks(old)?[0].der).content)
+      let names = ["", "", "", "d", "p", "q", "dp", "dq", "qi"]
+      var out: List[List[String]] = []
+      for i in 3..9 {
+        out.push([names[i], base64.url_encode(without_zeros(numbers[i].content))])
+      }
+      out
+    }
+  }
+}
+
+// ================================================================ several keys: KeySet
+
+/*
+  Several keys, one of which signed a token: the one its `kid` names. For
+  changing keys without signing anybody out: sign with the new one, and
+  take the old one too until its last token expires.
+*/
+type KeySet implements Keys {
+  list: List[Key]
+
+  // The keys of a JSON Web Key Set that were left out, and why.
+  skipped: List[String] = []
+
+  // How long others may keep what `publish` gives, in seconds.
+  cache_seconds: Int = 3600
+
+  fn cached_for(self, seconds: Int) -> KeySet {
+    var s = self
+    s.cache_seconds = seconds
+    s
+  }
+
+  fn matching(self, alg: String, kid: String) -> List[Key] {
+    pick(self.list, alg, kid)
+  }
+
+  // The first key: the one to sign with.
+  fn first(self) -> Key {
+    self.list[0]
+  }
+
+  // The public halves as a JSON Web Key Set (RFC 7517): what others need to
+  // check your tokens. Invalid with a shared secret among them.
+  fn jwks(self) -> String! {
+    var out: List[String] = []
+    for k in self.list {
+      out.push(k.jwk()?)
+    }
+    "\{\"keys\":[{out.join(",")}]\}"
+  }
+
+  // A route's function that gives `jwks()`:
+  // `.get("/.well-known/jwks.json", keys.publish)`.
+  fn publish(self, _req: http.Request) -> http.Response! {
+    let body = self.jwks()
+    http.Response(200, "application/json", body, []).with_header("Cache-Control", "public, max-age={self.cache_seconds}")
+  }
+}
+
+/*
+  The keys for a token. With a `kid`: the ones of that name, or else the
+  ones without a name. Without: any. Always and only for this algorithm.
+*/
+private fn pick(keys: List[Key], alg: String, kid: String) -> List[Key] {
+  var named: List[Key] = []
+  var others: List[Key] = []
+  for k in keys {
+    if not same_algorithm(alg, k.algorithm) {
+      continue
+    }
+    if kid == "" or k.id == kid {
+      named.push(k)
+    } else if k.id == "" {
+      others.push(k)
+    }
+  }
+  named.len() > 0 ? named : others
+}
+
+/*
+  A set of these keys, the one to sign with first. Invalid when it's empty,
+  when two keys for one algorithm have the same name, or when shared secrets
+  and public keys are mixed: those are for different people to know.
+*/
+fn keys(list: List[Key]) -> KeySet! {
+  if list.len() == 0 {
+    bad_key("there's no key")?
+  }
+  for i in 0..list.len() {
+    if list[i].is_secret() != list[0].is_secret() {
+      bad_key("shared secrets and public keys can't be in one set")?
+    }
+    for j in 0..i {
+      if list[i].id != "" and list[i].id == list[j].id and list[i].algorithm == list[j].algorithm {
+        bad_key("two keys are called {shown(list[i].id)}")?
+      }
+    }
+  }
+  KeySet(list)
+}
+
+/*
+  The keys in the text of a JSON Web Key Set: `\{"keys": [...]\}`. A key this
+  package can't use (for encryption, of an unknown kind, too short) is left
+  out, as RFC 7517 asks, and said in `skipped`. Invalid when none is left.
+*/
+fn jwks(text: String) -> KeySet! {
+  read_set(text, "", 1000)
+}
+
+private fn read_set(text: String, rsa: String, max: Int) -> KeySet! {
+  let read = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 16)) catch e {
+    return Invalid("jwt: the key set isn't JSON: {e.message}", {"reason": "key"})
+  }
+  let items = (read.get("keys") ?? jsonvalue.string("")).as_array() ?? []
+  if items.len() > max {
+    bad_key("the set has {items.len()} keys, more than {max}")?
+  }
+
+  // Two keys of one name leave it open which one signed: refused even when
+  // one of them can't be used.
+  var names: List[String] = []
+  for item in items {
+    let name = text_of(item, "kid")
+    let whole = "{text_of(item, "kty")} {text_of(item, "alg")} {name}"
+    if name != "" and names.contains(whole) {
+      bad_key("two keys are called {shown(name)}")?
+    }
+    names.push(whole)
+  }
+
+  var list: List[Key] = []
+  var skipped: List[String] = []
+  for item in items {
+    match read_jwk(item.encode(), "", rsa, false) {
+      ok(k) -> list.push(k)
+      err(e) -> skipped.push(e.message)
+    }
+  }
+  if list.len() == 0 {
+    let why = if skipped.len() > 0 { ": {skipped[0]}" } else { "" }
+    bad_key("there's no key to use in the set{why}")?
+  }
+  var set = keys(list)
+  set.skipped = skipped
+  set
+}
+
+// ================================================================ making tokens: Claims
+
+/*
+  A token to make. Start with `jwt.claims(value)`:
+
+    let token = jwt.claims(Session(user: 42))
+      .issuer("https://shop.example")
+      .audience("shop")
+      .expires_in(900)
+      .sign(key)
+
+  Anybody who has a signed token can read what's in it: no passwords, and
+  nothing its owner may not see.
+*/
+type Claims {
+  // The user's own, as the text of a JSON object.
+  body: String
+  named: List[Extra] = []
+  headers: List[Extra] = []
+  to: List[String] = []
+
+  // Seconds a token lasts; 0: it says nothing about it.
+  lifetime: Int = 3600
+  clock: Int = -1
+  kind: String = "JWT"
+
+  // A claim of its own, one of the standard ones or not.
+  fn claim(self, name: String, value: Json) -> Claims {
+    self.with_claim(name, value)
+  }
+
+  private fn with_claim(self, name: String, text: String) -> Claims {
+    var c = self
+    c.named = put(c.named, name, text)
+    c
+  }
+
+  // Who makes the token (`iss`): your site's address.
+  fn issuer(self, name: String) -> Claims {
+    self.with_claim("iss", quoted(name))
+  }
+
+  // Who it's about (`sub`): the person's number or name.
+  fn subject(self, name: String) -> Claims {
+    self.with_claim("sub", quoted(name))
+  }
+
+  // Who it's for (`aud`): the service that will check it. Call it again for
+  // each other one.
+  fn audience(self, name: String) -> Claims {
+    var c = self
+    c.to.push(name)
+    c
+  }
+
+  // It's good for this many seconds from now (`exp`). An hour by default.
+  fn expires_in(self, seconds: Int) -> Claims {
+    var c = self
+    c.lifetime = seconds
+    c
+  }
+
+  // It's good until this moment.
+  fn expires_at(self, when: time.Time) -> Claims {
+    self.with_claim("exp", "{seconds_of(when)}")
+  }
+
+  // It's good for ever: nobody can take it back. A guard refuses it, unless
+  // it's told `without_expiry()`.
+  fn never_expires(self) -> Claims {
+    self.expires_in(0)
+  }
+
+  // It isn't good before this moment (`nbf`).
+  fn not_before(self, when: time.Time) -> Claims {
+    self.with_claim("nbf", "{seconds_of(when)}")
+  }
+
+  // The token's own name (`jti`), to be able to refuse that one later.
+  fn id(self, id: String) -> Claims {
+    self.with_claim("jti", quoted(id))
+  }
+
+  // A name nobody can guess: 128 random bits.
+  fn random_id(self) -> Claims {
+    self.id(crypto.random_bytes(16).hex())
+  }
+
+  // What kind of token it is (`typ`): "at+jwt" for an access token. A guard
+  // that asks for a type takes no other.
+  fn typ(self, name: String) -> Claims {
+    var c = self
+    c.kind = name
+    c
+  }
+
+  // One more field in the token's header.
+  fn header(self, name: String, value: Json) -> Claims {
+    var c = self
+    c.headers = put(c.headers, name, value)
+    c
+  }
+
+  // The time it's made at, instead of now: for tests.
+  fn at(self, when: time.Time) -> Claims {
+    var c = self
+    c.clock = seconds_of(when)
+    c
+  }
+
+  // The token, signed.
+  fn sign(self, key: Key) -> String! {
+    let body = self.json()
+    if self.headers.len() == 0 and self.kind == "JWT" {
+      return seal(token_header(key), base64.url_encode(body.to_bytes()), key)
+    }
+    Payload(data: body.to_bytes(), headers: self.headers, kind: self.kind).sign(key)
+  }
+
+  // The token, encrypted for whoever has the same secret, who also knows by
+  // it that nobody else made it. Only for `a256gcm` and `a256gcmkw`.
+  fn encrypt(self, lock: Lock) -> String! {
+    if not lock.is_secret() {
+      bad_key("a token that's only encrypted with a public key could come from anyone: use sign_and_encrypt")?
+    }
+    Payload(data: self.json().to_bytes(), headers: self.headers, kind: self.kind).encrypt(lock)
+  }
+
+  // The token signed, then encrypted: only who has the lock's key can read
+  // it, and the signature says who made it.
+  fn sign_and_encrypt(self, key: Key, lock: Lock) -> String! {
+    Payload(data: self.sign(key).to_bytes(), kind: "JWT").cty("JWT").encrypt(lock)
+  }
+
+  // All the claims as JSON: what `sign` signs.
+  fn json(self) -> String! {
+    if self.body.contains(":\"[hidden]\"") {
+      bad_setting("a #[Sensitive] field can't go in a token, which its owner can read: leave it out of the type")?
+    }
+    var added = self.named
+    if self.to.len() == 1 {
+      added = put(added, "aud", quoted(self.to[0]))
+    } else if self.to.len() > 1 {
+      added = put(added, "aud", json.encode(self.to))
+    }
+
+    if self.lifetime < 0 {
+      bad_setting("a token can't last {self.lifetime} seconds")?
+    }
+    let now = if self.clock >= 0 { self.clock } else { now_seconds() }
+    let text = merge(self.body, added, now, self.lifetime)
+
+    // What a guard could never read is refused here.
+    standard(text) catch _ {
+      return Invalid("jwt: a standard claim has the wrong kind of value: iss, sub and jti are text, aud is text or a list of texts, exp, nbf and iat are numbers", {"reason": "settings"})
+    }
+    text
+  }
+}
+
+// One more claim or header field: its name, and its value as JSON.
+private type Extra {
+  name: String
+  text: String
+}
+
+// The list with this one added, or in the place of the one of its name.
+private fn put(list: List[Extra], name: String, text: String) -> List[Extra] {
+  var out = list
+  for i in 0..out.len() {
+    if out[i].name == name {
+      out[i].text = text
+      return out
+    }
+  }
+  out.push(Extra(name, text))
+  out
+}
+
+// The user's object with the other claims in it. `iat` and `exp` are added
+// when nobody gave them. A `none` isn't written: it would be longer, and
+// some readers take null for a wrong value.
+private fn merge(body: String, added: List[Extra], now: Int, lifetime: Int) -> String! {
+  if not body.starts_with("\{") {
+    bad_setting("claims are a type with fields, or a Map: a token holds a JSON object")?
+  }
+  var all = added
+  if not has_name(all, "iat") {
+    all.push(Extra("iat", "{now}"))
+  }
+  let expires = lifetime > 0 and not has_name(all, "exp")
+  if expires {
+    all.push(Extra("exp", "{now + lifetime}"))
+  }
+
+  var plain = not body.contains(":null")
+  for x in all {
+    plain = plain and not body.contains("\"{x.name}\":")
+  }
+  if plain {
+    var parts: List[String] = []
+    if body != "\{\}" {
+      parts.push(body.slice(1, body.len() - 1))
+    }
+    for x in all {
+      parts.push("{quoted(x.name)}:{x.text}")
+    }
+    return "\{{parts.join(",")}\}"
+  }
+
+  // The type has a claim of the same name: a call of the builder wins, and
+  // the two that are added by themselves don't.
+  var tree = jsonvalue.parse(body)
+  for name in tree.keys() {
+    if (tree.get(name) ?? jsonvalue.string("")).is_null() {
+      tree = tree.without(name)
+    }
+  }
+  for x in all {
+    if has_name(added, x.name) or not tree.has(x.name) {
+      tree = tree.with(x.name, jsonvalue.parse(x.text)?)
+    }
+  }
+  tree.encode()
+}
+
+private fn has_name(list: List[Extra], name: String) -> Bool {
+  for x in list {
+    if x.name == name {
+      return true
+    }
+  }
+  false
+}
+
+/*
+  A token to make, from a value of your own type, or a Map:
+
+    jwt.claims(Session(user: 42, city: "Montreal")).sign(key)
+
+  Its fields are the claims. `iat` (now) and `exp` (in an hour) are added.
+*/
+fn claims(value: Json) -> Claims {
+  Claims(value)
+}
+
+// The same from the text of a JSON object. Invalid when it isn't one.
+fn claims_json(text: String) -> Claims! {
+  let tree = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error")) catch e {
+    return Invalid("jwt: the claims aren't JSON: {e.message}", {"reason": "settings"})
+  }
+  Claims(tree.encode())
+}
+
+// The usual case in one call: this value, good for an hour.
+fn sign(value: Json, key: Key) -> String! {
+  Claims(value).sign(key)
+}
+
+// A token's three parts, once two are written.
+private fn seal(head: String, body: String, key: Key) -> String! {
+  let signed = "{head}.{body}"
+  "{signed}.{base64.url_encode(key.sign(signed.to_bytes())?)}"
+}
+
+// The header of an ordinary token, in base64url.
+private fn token_header(key: Key) -> String {
+  let kid = if key.id == "" { "" } else { ",\"kid\":{quoted(key.id)}" }
+  base64.url_encode("\{\"alg\":\"{key.algorithm}\",\"typ\":\"JWT\"{kid}\}".to_bytes())
+}
+
+// ================================================================ a token that was checked: Token
+
+/*
+  A token whose signature and claims were checked, or one from `unverified`,
+  where nothing was. Times are in seconds since 1970, none when the token
+  doesn't say.
+*/
+type Token {
+  algorithm: String = ""
+  key_id: String = ""
+  kind: String = ""
+
+  issuer: String = ""
+  subject: String = ""
+  audience: List[String] = []
+  id: String = ""
+  expires_at: Int? = none
+  not_before: Int? = none
+  issued_at: Int? = none
+
+  // All the claims, as JSON text.
+  payload: String = ""
+
+  // The claims as your own type: `let s: Session = token.read()`. A field
+  // the token doesn't have needs a default, or a `T?`.
+  fn read[T](self) -> T! {
+    let read: T? = json.decode(self.payload)
+    match read {
+      some(value) -> value
+      none -> Unauthorized("jwt: the claims don't fit the type: a field is missing, or has another kind of value", {"reason": "claims"})
+    }
+  }
+
+  // One claim of any kind, none when the token doesn't have it.
+  fn claim(self, name: String) -> jsonvalue.Value? {
+    let tree = jsonvalue.parse(self.payload) catch jsonvalue.empty_object()
+    tree.get(name)
+  }
+
+  // A claim that's text, "" when it's missing or something else.
+  fn text(self, name: String) -> String {
+    (self.claim(name) ?? jsonvalue.string("")).as_string() ?? ""
+  }
+
+  // What the token allows: OAuth's "scope", words with spaces between, or
+  // Azure's "scp", a text or a list.
+  fn scopes(self) -> List[String] {
+    var out: List[String] = []
+    for name in ["scope", "scp"] {
+      let value = self.claim(name) ?? jsonvalue.string("")
+      var texts = [value.as_string() ?? ""]
+      for item in value.items() {
+        texts.push(item.as_string() ?? "")
+      }
+      for word in texts.join(" ").split(" ") {
+        if word != "" {
+          out.push(word)
+        }
+      }
+    }
+    out
+  }
+
+  fn has_scope(self, name: String) -> Bool {
+    self.scopes().contains(name)
+  }
+}
+
+// The standard claims as JSON holds them; `aud` may be one or many.
+private type OneFor {
+  iss: String?
+  sub: String?
+  aud: String?
+  jti: String?
+  exp: Float?
+  nbf: Float?
+  iat: Float?
+}
+
+private type ManyFor {
+  iss: String?
+  sub: String?
+  aud: List[String]?
+  jti: String?
+  exp: Float?
+  nbf: Float?
+  iat: Float?
+}
+
+// The standard claims in the payload.
+private fn standard(payload: String) -> Token! {
+  let one: OneFor? = json.decode(payload)
+  match one {
+    some(c) -> {
+      let to = match c.aud {
+        some(name) -> [name]
+        none -> []
+      }
+      return token_from(c, to, payload)
+    }
+    none -> {}
+  }
+
+  let many: ManyFor? = json.decode(payload)
+  match many {
+    some(c) -> token_from(OneFor(c.iss, c.sub, none, c.jti, c.exp, c.nbf, c.iat), c.aud ?? [], payload)
+    none -> Unauthorized("jwt: the claims aren't a JSON object, or a standard one has the wrong kind of value", {"reason": "malformed"})
+  }
+}
+
+private fn token_from(c: OneFor, to: List[String], payload: String) -> Token! {
+  Token(
+    issuer: c.iss ?? "",
+    subject: c.sub ?? "",
+    audience: to,
+    id: c.jti ?? "",
+    expires_at: moment(c.exp)?,
+    not_before: moment(c.nbf)?,
+    issued_at: moment(c.iat)?,
+    payload: payload
+  )
+}
+
+// Seconds may have a fraction (RFC 7519, 2): it's dropped.
+private fn moment(seconds: Float?) -> Int?! {
+  match seconds {
+    some(x) -> {
+      if x.abs() > 9_000_000_000_000_000.0 {
+        refuse("malformed", "a time in the token is out of range")?
+      }
+      let whole: Int? = x.floor().to_int()
+      whole
+    }
+    none -> none
+  }
+}
+
+/*
+  What a token says, without checking anything: anybody can write one. Only
+  to choose the guard that will check it, by its `issuer` or `key_id`, or to
+  look at one while you search for a mistake.
+*/
+fn unverified(token: String) -> Token! {
+  let p = split(token)
+  let head = read_header(p.head)
+  var t = standard(text_in(p.body)?)
+  t.algorithm = head.alg
+  t.key_id = head.kid ?? ""
+  t.kind = head.typ ?? ""
+  t
+}
+
+// ================================================================ checking tokens: Guard
+
+/*
+  What a token must be to be let in. Make it once, when the program starts:
+
+    let auth = jwt.guard(key).issuer("https://shop.example").audience("shop")
+
+    let session: Session = auth.read(token)
+
+  Each call gives a guard with one more rule; none changes the one before.
+*/
+type Guard {
+  keys: Keys
+
+  #[Sensitive]
+  locks: List[Lock] = []
+  signed: Bool = true
+
+  issuers: List[String] = []
+  audiences: List[String] = []
+  every_audience: Bool = false
+  any_audience: Bool = false
+  subjects: List[String] = []
+  types: List[String] = ["", "JWT", "at+jwt"]
+  wanted: List[Extra] = []
+  scopes: List[String] = []
+  checks: List[fn(Token) -> !] = []
+
+  leeway_seconds: Int = 60
+  must_expire: Bool = true
+  max_age_seconds: Int = 0
+  check_issued: Bool = true
+  need_not_before: Bool = false
+  max_bytes: Int = 16384
+  clock: Int = -1
+
+  sources: List[Source] = []
+  area: String = ""
+  loggers: List[fn(Error)] = []
+
+  // ---------------------------------------------------------------- rules
+
+  // Who made the token (`iss`), letter for letter. Call it again to accept
+  // another one too.
+  fn issuer(self, name: String) -> Guard {
+    var g = self
+    g.issuers.push(name)
+    g
+  }
+
+  // Your own name in `aud`. Without this, a token that's for somebody is
+  // refused: it isn't known to be for you. Called again, one of the names
+  // is enough.
+  fn audience(self, name: String) -> Guard {
+    var g = self
+    g.audiences.push(name)
+    g
+  }
+
+  // The token must be for every name given to `audience`, not one of them.
+  fn all_audiences(self) -> Guard {
+    var g = self
+    g.every_audience = true
+    g
+  }
+
+  // Take a token whoever it's for.
+  fn ignore_audience(self) -> Guard {
+    var g = self
+    g.any_audience = true
+    g
+  }
+
+  // Who the token must be about (`sub`).
+  fn subject(self, name: String) -> Guard {
+    var g = self
+    g.subjects.push(name)
+    g
+  }
+
+  // The only kind of token to take (`typ`). Otherwise no type, "JWT" and
+  // "at+jwt" are, so that a sign-out notice isn't taken for a sign-in.
+  // Called again, one of them is enough.
+  fn typ(self, name: String) -> Guard {
+    var g = self
+    if g.types.contains("") {
+      g.types = []
+    }
+    g.types.push(name)
+    g
+  }
+
+  // A claim that must have exactly this value: `.claim("token_use", "access")`.
+  fn claim(self, name: String, value: Json) -> Guard {
+    var g = self
+    g.wanted.push(Extra(name, value))
+    g
+  }
+
+  // What the token must allow (`scope`). Without it, the failure is
+  // Forbidden: we know who it is, and they may not do this.
+  fn scope(self, name: String) -> Guard {
+    var g = self
+    g.scopes.push(name)
+    g
+  }
+
+  // A check of your own, the last one: a list of tokens taken back, say.
+  // What it fails with is what `read` fails with.
+  fn check(self, rule: fn(Token) -> !) -> Guard {
+    var g = self
+    g.checks.push(rule)
+    g
+  }
+
+  // How far two computers' clocks may be apart, in seconds: 60 unless you
+  // say otherwise. An expired token is taken this much longer.
+  fn leeway(self, seconds: Int) -> Guard {
+    var g = self
+    g.leeway_seconds = seconds
+    g
+  }
+
+  // Take tokens that don't say when they expire. Those that do still must
+  // not be expired.
+  fn without_expiry(self) -> Guard {
+    var g = self
+    g.must_expire = false
+    g
+  }
+
+  // Refuse a token made more than this many seconds ago (`iat`), however
+  // long it says it lasts.
+  fn max_age(self, seconds: Int) -> Guard {
+    var g = self
+    g.max_age_seconds = seconds
+    g
+  }
+
+  // Take tokens that say they were made in the future.
+  fn ignore_issued_at(self) -> Guard {
+    var g = self
+    g.check_issued = false
+    g
+  }
+
+  // Refuse a token that doesn't say when it starts (`nbf`).
+  fn require_not_before(self) -> Guard {
+    var g = self
+    g.need_not_before = true
+    g
+  }
+
+  // The longest token read, in bytes: 16384 unless you say otherwise.
+  fn max_size(self, bytes: Int) -> Guard {
+    var g = self
+    g.max_bytes = bytes
+    g
+  }
+
+  // Tokens come encrypted (`sign_and_encrypt`): this opens them. Call it
+  // again with the old key while you change keys.
+  fn inside(self, lock: Lock) -> Guard {
+    var g = self
+    g.locks.push(lock)
+    g
+  }
+
+  // The time, instead of now: for tests.
+  fn at(self, when: time.Time) -> Guard {
+    var g = self
+    g.clock = seconds_of(when)
+    g
+  }
+
+  // ---------------------------------------------------------------- checking
+
+  // Gets the keys of another server now, so that a wrong address stops the
+  // program when it starts and not at the first visitor.
+  fn ready(self) -> ! {
+    self.keys.ready()
+  }
+
+  // Checks everything, and gives the claims as your own type.
+  fn read[T](self, token: String) -> T! {
+    self.verify(token).read()
+  }
+
+  // Checks everything, and gives the token.
+  fn verify(self, token: String) -> Token! {
+    if token.len() > self.max_bytes {
+      refuse("too_large", "the token has {token.len()} bytes, more than {self.max_bytes}")?
+    }
+    if self.locks.len() == 0 {
+      return self.open(token)
+    }
+
+    let opened = open_compact(token, self.locks, [])
+    let text = opened.payload.to_string() ?? ""
+    if self.signed {
+      return self.open(text)
+    }
+    var t = standard(text)
+    t.algorithm = opened.algorithm
+    t.key_id = opened.key_id
+    t.kind = opened.kind
+    self.judge(t)
+    t
+  }
+
+  // A signed token: its header, its signature, then its claims. Nothing in
+  // the claims is looked at before the signature is right.
+  private fn open(self, token: String) -> Token! {
+    let p = split(token)
+    let head = read_header(p.head)
+    match head.crit {
+      some(names) -> refuse("critical", "the token needs {shown(names.join(", "))} understood (\"crit\"), and it isn't here")?
+      none -> {}
+    }
+    let alg = head.alg
+    let kid = head.kid ?? ""
+    if not ALGORITHMS.contains(alg) and alg != "Ed25519" {
+      refuse("algorithm", "the token says it's signed with {shown(alg)}, which isn't accepted")?
+    }
+
+    let signature = decoded(p.signature) ?? "".to_bytes()
+    if signature.len() == 0 {
+      refuse("malformed", "the token has no signature, or one that isn't base64url")?
+    }
+    let fitting = self.keys.matching(alg, kid)
+    if fitting.len() == 0 {
+      let named = if kid == "" { "" } else { " called {shown(kid)}" }
+      refuse("key", "no key{named} is for the algorithm {shown(alg)}, which the token says it's signed with")?
+    }
+    if not signed_by_one(fitting, alg, p.signed, signature) {
+      refuse("signature", "the signature isn't right: another key signed the token, or it was changed")?
+    }
+
+    var t = standard(text_in(p.body)?)
+    t.algorithm = alg
+    t.key_id = kid
+    t.kind = head.typ ?? ""
+    self.judge(t)
+    t
+  }
+
+  // Everything but the signature.
+  private fn judge(self, t: Token) -> ! {
+    if not has_type(self.types, t.kind) {
+      refuse("type", "the token is a {shown(t.kind)}, which isn't accepted: say which with typ(...)")?
+    }
+    self.judge_times(t)?
+    self.judge_names(t)?
+    self.judge_claims(t)?
+    for rule in self.checks {
+      rule(t)?
+    }
+  }
+
+  private fn judge_times(self, t: Token) -> ! {
+    let now = if self.clock >= 0 { self.clock } else { now_seconds() }
+    match t.expires_at {
+      some(at) -> if now >= at + self.leeway_seconds {
+        refuse("expired", "the token expired {now - at} seconds ago")?
+      }
+      none -> if self.must_expire {
+        refuse("no_expiry", "the token doesn't say when it expires (\"exp\")")?
+      }
+    }
+
+    match t.not_before {
+      some(at) -> if now < at - self.leeway_seconds {
+        refuse("not_yet", "the token isn't good for another {at - now} seconds")?
+      }
+      none -> if self.need_not_before {
+        refuse("not_yet", "the token doesn't say when it starts (\"nbf\")")?
+      }
+    }
+
+    match t.issued_at {
+      some(at) -> {
+        if self.check_issued and now < at - self.leeway_seconds {
+          refuse("future", "the token was made {at - now} seconds in the future")?
+        }
+        if self.max_age_seconds > 0 and now > at + self.max_age_seconds + self.leeway_seconds {
+          refuse("too_old", "the token was made {now - at} seconds ago, more than {self.max_age_seconds}")?
+        }
+      }
+      none -> if self.max_age_seconds > 0 {
+        refuse("too_old", "the token doesn't say when it was made (\"iat\")")?
+      }
+    }
+  }
+
+  private fn judge_names(self, t: Token) -> ! {
+    if self.issuers.len() > 0 and (t.issuer == "" or not self.issuers.contains(t.issuer)) {
+      refuse("issuer", "the token is from {shown(t.issuer)}, not from {self.issuers.join(" or ")}")?
+    }
+    if self.subjects.len() > 0 and (t.subject == "" or not self.subjects.contains(t.subject)) {
+      refuse("subject", "the token is about {shown(t.subject)}")?
+    }
+    if self.any_audience {
+      return
+    }
+
+    let whose = shown(t.audience.join(", "))
+    if self.audiences.len() == 0 {
+      if t.audience.len() > 0 {
+        refuse("audience", "the token is for {whose}: say who you are with audience(...)")?
+      }
+      return
+    }
+    var found = 0
+    for name in self.audiences {
+      if t.audience.contains(name) {
+        found += 1
+      }
+    }
+    if found == 0 or self.every_audience and found < self.audiences.len() {
+      refuse("audience", "the token is for {whose}, not for {self.audiences.join(self.every_audience ? " and " : " or ")}")?
+    }
+  }
+
+  private fn judge_claims(self, t: Token) -> ! {
+    for w in self.wanted {
+      let right = match t.claim(w.name) {
+        some(value) -> value.equals(jsonvalue.parse(w.text)?)
+        none -> false
+      }
+      if not right {
+        refuse("claim", "the claim {shown(w.name)} isn't {shown(w.text)}")?
+      }
+    }
+    for name in self.scopes {
+      if not t.has_scope(name) {
+        return Forbidden("jwt: the token doesn't allow {shown(name)} (\"scope\")", {"reason": "scope"})
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- web
+
+  // Take the token from this cookie, too. Forms of other sites send cookies
+  // along: keep the cookie `SameSite`, as `http.Cookie` does by itself.
+  fn from_cookie(self, name: String) -> Guard {
+    self.from("cookie", name)
+  }
+
+  // Take the token from this header, whole: "X-Amzn-Oidc-Data".
+  fn from_header(self, name: String) -> Guard {
+    self.from("header", name)
+  }
+
+  // Take the token from the address: `?access_token=...`. Addresses end up
+  // in logs: only for what can't send a header, like a browser's WebSocket.
+  fn from_query(self, name: String) -> Guard {
+    self.from("query", name)
+  }
+
+  private fn from(self, place: String, name: String) -> Guard {
+    var g = self
+    g.sources.push(Source(place, name))
+    g
+  }
+
+  // The name of the protected area, for the 401's `WWW-Authenticate`.
+  fn realm(self, name: String) -> Guard {
+    var g = self
+    g.area = name
+    g
+  }
+
+  // Called with every refusal of a web request, which says why: visitors
+  // aren't told. `e.fields["reason"]` is the check that failed.
+  fn log(self, write: fn(Error)) -> Guard {
+    var g = self
+    g.loggers.push(write)
+    g
+  }
+
+  /*
+    Lets in only requests with a good token, for `.before(auth.required)`.
+    The visitor gets a plain 401 (403 for a scope, 503 when the keys can't
+    be had), and `log` the reason.
+  */
+  fn required(self, req: http.Request) -> ! {
+    self.verify_request(req)
+  }
+
+  /*
+    The same for `.around(auth.protect)`, which also keeps the token for the
+    routes: `let session: Session = jwt.user(req)`.
+  */
+  fn protect(self, req: http.Request, next: fn(http.Request) -> http.Response!) -> http.Response! {
+    let t = self.verify_request(req) catch e {
+      return self.refusal(e, self.token_in(req) != "")
+    }
+    let about = json.encode(About(t.algorithm, t.key_id, t.kind))
+    next(req.with("jwt.payload", t.payload).with("jwt.about", about))
+  }
+
+  // Checks a request's token and gives its claims, in one route that isn't
+  // behind `protect`.
+  fn user[T](self, req: http.Request) -> T! {
+    self.verify_request(req).read()
+  }
+
+  // Checks a request's token. The failure says nothing: `log` gets why.
+  fn verify_request(self, req: http.Request) -> Token! {
+    self.verify_sent(req) catch e {
+      for write in self.loggers {
+        write(e)
+      }
+      match e.kind {
+        Forbidden -> return Forbidden("you may not do this")
+        Unavailable -> return Unavailable("try again later")
+        _ -> return Unauthorized("sign in first")
+      }
+    }
+  }
+
+  private fn verify_sent(self, req: http.Request) -> Token! {
+    let token = self.token_in(req)
+    if token == "" {
+      refuse("missing", "the request has no token")?
+    }
+    self.verify(token)
+  }
+
+  // The token of a request: from the places that were named, in their
+  // order, or else "Authorization: Bearer ...". "" when there's none.
+  private fn token_in(self, req: http.Request) -> String {
+    for s in self.sources {
+      let found = match s.place {
+        "cookie" -> req.cookie(s.name).text() ?? ""
+        "header" -> req.header(s.name) ?? ""
+        _ -> req.query(s.name).text() ?? ""
+      }
+      if found != "" {
+        return found
+      }
+    }
+    let sent = req.header("Authorization") ?? ""
+    if sent.len() > 7 and sent.slice(0, 7).lower() == "bearer " {
+      return sent.slice(7, sent.len()).trim()
+    }
+    ""
+  }
+
+  private fn refusal(self, e: Error, sent: Bool) -> http.Response {
+    let failed: http.Response! = e
+    let answer = http.answer(failed)
+    if answer.code != 401 {
+      return answer
+    }
+    var parts: List[String] = []
+    if self.area != "" {
+      parts.push("realm={quoted(self.area)}")
+    }
+    if sent {
+      parts.push("error=\"invalid_token\"")
+    }
+    answer.with_header("WWW-Authenticate", "Bearer {parts.join(", ")}".trim())
+  }
+}
+
+// A place of a request to look for the token in.
+private type Source {
+  place: String
+  name: String
+}
+
+// What a request remembers of its token besides the claims.
+private type About {
+  algorithm: String
+  key_id: String
+  kind: String
+}
+
+// A guard for tokens signed with this key, or with one of these keys.
+fn guard(keys: Keys) -> Guard {
+  Guard(keys)
+}
+
+// A guard for tokens that are encrypted with a shared secret and not
+// signed: `Claims.encrypt`.
+fn sealed(lock: Lock) -> Guard! {
+  if not lock.is_secret() {
+    bad_key("anybody can encrypt with a public key: that doesn't say who made the token")?
+  }
+  Guard(keys: KeySet([]), locks: [lock], signed: false)
+}
+
+/*
+  Checks a token and gives its claims as your own type, with the usual
+  rules: `let session: Session = jwt.read(token, key)`. For more rules, make
+  a `guard`.
+*/
+fn read[T](token: String, keys: Keys) -> T! {
+  Guard(keys).read(token)
+}
+
+/*
+  The claims of a request that went through `protect`:
+
+    let session: Session = jwt.user(req)
+*/
+fn user[T](req: http.Request) -> T! {
+  token_of(req).read()
+}
+
+// The token of a request that went through `protect`.
+fn token_of(req: http.Request) -> Token! {
+  let payload = req.note("jwt.payload").text() ?? ""
+  if payload == "" {
+    return error("jwt: this route isn't behind auth.protect: add .around(auth.protect) to its routes")
+  }
+  let about: About? = json.decode(req.note("jwt.about").text() ?? "")
+  let a = about ?? About("", "", "")
+  var t = standard(payload)
+  t.algorithm = a.algorithm
+  t.key_id = a.key_id
+  t.kind = a.kind
+  t
+}
+
+// ================================================================ keys from an address: remote and discover
+
+/*
+  How the keys of another server are fetched and kept. The defaults suit
+  Google, Auth0, Cognito, Okta, Microsoft and Keycloak.
+*/
+type Fetch {
+  // The whole fetch must end in this time, redirects included.
+  timeout_ms: Int = 10000
+
+  // The largest answer, and the most keys in it.
+  max_size: Int = 524288
+  max_keys: Int = 100
+
+  // How long the keys are kept: what the server says (`max-age`), within
+  // these two, or `keep_seconds` when it doesn't say.
+  keep_seconds: Int = 3600
+  least_seconds: Int = 300
+  most_seconds: Int = 86400
+
+  // Kept keys that are too old are still used this much longer while the
+  // server can't be reached.
+  stale_seconds: Int = 86400
+
+  // A token with a new `kid` makes the keys be fetched again, but not more
+  // often than this: anybody can send tokens with made-up names.
+  wait_seconds: Int = 30
+
+  // After a fetch that failed, the time to the next.
+  retry_seconds: Int = 5
+
+  // Requests that wait for a fetch at once; the others are told to try
+  // again later.
+  max_waiting: Int = 10000
+
+  redirects: Int = 3
+
+  // The algorithms to take, and the one of an RSA key that doesn't say.
+  algorithms: List[String] = PUBLIC_ALGORITHMS
+  rsa: String = "RS256"
+
+  // A file with your own certificate authority, "" for the system's.
+  ca_file: String = ""
+
+  // http:// is refused, except on this computer: whoever is on the way
+  // could give their own keys.
+  allow_http: Bool = false
+}
+
+/*
+  The keys of another server, fetched when they're first needed and kept.
+  One process keeps them for the whole program: make it once, when the
+  program starts.
+*/
+type Remote implements Keys {
+  address: String
+  settings: Fetch
+  box: Channel[Ask]
+
+  fn matching(self, alg: String, kid: String) -> List[Key]! {
+    self.ask(alg, kid)
+  }
+
+  fn ready(self) -> ! {
+    self.ask("", "")
+  }
+
+  private fn ask(self, alg: String, kid: String) -> List[Key]! {
+    let reply: Channel[List[Key]!] = channel()
+    self.box.send(Find(alg, kid, reply))
+    let late: List[Key]! = Unavailable("jwt: the keys of {self.address} didn't come in time", {"reason": "keys"})
+    reply.receive_within(self.settings.timeout_ms + 2000).value() ?? late
+  }
+
+  // Ends the process that keeps the keys: for a program that makes many.
+  fn close(self) {
+    self.box.send(Stop)
+  }
+}
+
+// What the process that keeps the keys is told.
+private enum Ask {
+  // The keys for a token; with "" as the algorithm, whether there are any.
+  Find(alg: String, kid: String, reply: Channel[List[Key]!])
+
+  // A fetch ended: the keys, how long to keep them, or what went wrong.
+  Fetched(keys: List[Key], keep_seconds: Int, problem: String)
+  Stop
+}
+
+/*
+  The keys at the address of a JSON Web Key Set:
+
+    let auth = jwt.guard(jwt.remote("https://www.googleapis.com/oauth2/v3/certs"))
+      .issuer("https://accounts.google.com")
+      .audience("your-client-id")
+*/
+fn remote(url: String) -> Remote! {
+  remote_with(url, Fetch())
+}
+
+fn remote_with(url: String, settings: Fetch) -> Remote! {
+  check_address(url, settings)
+  start(url, "", settings)
+}
+
+/*
+  A guard for a sign-in service (OpenID Connect), from its name alone: its
+  keys are where `<issuer>/.well-known/openid-configuration` says, and a
+  token must be from it.
+
+    let auth = jwt.discover("https://accounts.google.com").audience("your-client-id")
+*/
+fn discover(issuer: String) -> Guard! {
+  discover_with(issuer, Fetch())
+}
+
+fn discover_with(issuer: String, settings: Fetch) -> Guard! {
+  check_address(issuer, settings)
+  Guard(start(issuer, issuer, settings)?).issuer(issuer)
+}
+
+private fn start(address: String, issuer: String, settings: Fetch) -> Remote! {
+  let f = settings
+  if f.timeout_ms < 1 or f.max_size < 1 or f.max_keys < 1 or f.max_waiting < 1 or f.redirects < 0 {
+    bad_setting("a Fetch needs a timeout_ms, max_size, max_keys and max_waiting of 1 or more, and no negative redirects")?
+  }
+  if f.keep_seconds < 0 or f.least_seconds < 0 or f.most_seconds < f.least_seconds or f.stale_seconds < 0 or f.wait_seconds < 0 or f.retry_seconds < 0 {
+    bad_setting("the seconds of a Fetch can't be negative, nor most_seconds less than least_seconds")?
+  }
+  for a in settings.algorithms {
+    if not PUBLIC_ALGORITHMS.contains(a) {
+      bad_setting("the keys of another server can't be for {shown(a)}: they're public")?
+    }
+  }
+  let box: Channel[Ask] = channel()
+  spawn keep_keys(address, issuer, settings, box)
+  Remote(address, settings, box)
+}
+
+private fn check_address(url: String, settings: Fetch) -> ! {
+  if url.starts_with("https://") {
+    return
+  }
+  if not url.starts_with("http://") {
+    bad_setting("the address of the keys starts with https://, and this is {shown(url)}")?
+  }
+  let host = url.slice(7, url.len()).split("/").first() ?? ""
+  let name = host.split(":").first() ?? ""
+  let port = host.slice(name.len(), host.len())
+  let here = (name == "localhost" or name == "127.0.0.1") and (port == "" or (port.slice(1, port.len()).to_int() ?? 0) > 0)
+  if not here and not settings.allow_http {
+    bad_setting("{shown(url)} isn't https://: whoever is on the way could give their own keys")?
+  }
+}
+
+// A request that waits for the keys being fetched.
+private type Waiting {
+  alg: String
+  kid: String
+  reply: Channel[List[Key]!]
+}
+
+// The process that keeps the keys: it answers from what it has, and has
+// another process fetch, so that a slow server never holds up a known key.
+private fn keep_keys(address: String, issuer: String, f: Fetch, box: Channel[Ask]) {
+  var held: List[Key] = []
+  var fresh_until = 0
+  var usable_until = 0
+  var next_try = 0
+  var fetching_until = 0
+  var problem = ""
+  var waiting: List[Waiting] = []
+
+  for message in box {
+    let now = now_ms()
+    match message {
+      Find(alg, kid, reply) -> {
+        let usable = held.len() > 0 and now < usable_until
+        let found = if usable { wanted(held, alg, kid) } else { [] }
+        let fetching = now < fetching_until
+        let start = not fetching and now >= next_try and (found.len() == 0 or now >= fresh_until)
+        if start {
+          fetching_until = now + f.timeout_ms + 1000
+          spawn fetch_keys(address, issuer, f, box)
+        }
+
+        if found.len() > 0 {
+          reply.send(found)
+        } else if (start or fetching) and waiting.len() < f.max_waiting {
+          waiting.push(Waiting(alg, kid, reply))
+        } else {
+          reply.send(answer_for(held, usable, alg, kid, address, problem))
+        }
+      }
+      Fetched(keys, keep_seconds, went_wrong) -> {
+        fetching_until = 0
+        problem = went_wrong
+        if went_wrong == "" {
+          held = keys
+          fresh_until = now + keep_seconds * 1000
+          usable_until = fresh_until + f.stale_seconds * 1000
+          next_try = now + f.wait_seconds * 1000
+        } else {
+          next_try = now + f.retry_seconds * 1000
+        }
+        for w in waiting {
+          w.reply.send(answer_for(held, now < usable_until, w.alg, w.kid, address, problem))
+        }
+        waiting = []
+      }
+      Stop -> return
+    }
+  }
+}
+
+// The keys to answer with, or why there are none: a `kid` that isn't among
+// the keys is the token's fault, no keys at all is the server's.
+private fn answer_for(held: List[Key], usable: Bool, alg: String, kid: String, address: String, problem: String) -> List[Key]! {
+  if not usable {
+    no_keys("the keys of {address} can't be had: {problem ?: "too many requests wait for them"}")?
+  }
+  wanted(held, alg, kid)
+}
+
+private fn wanted(held: List[Key], alg: String, kid: String) -> List[Key] {
+  alg == "" ? held : pick(held, alg, kid)
+}
+
+// Fetches the keys once, and tells the process that keeps them.
+private fn fetch_keys(address: String, issuer: String, f: Fetch, box: Channel[Ask]) {
+  let got: Got! = get_keys(address, issuer, f)
+  match got {
+    ok(g) -> box.send(Fetched(g.keys, g.keep_seconds, ""))
+    err(e) -> box.send(Fetched([], 0, e.message))
+  }
+}
+
+private type Got {
+  keys: List[Key]
+  keep_seconds: Int
+}
+
+// What a sign-in service says of itself (OpenID Connect Discovery).
+private type Service {
+  issuer: String
+  jwks_uri: String
+}
+
+private fn get_keys(address: String, issuer: String, f: Fetch) -> Got! {
+  let end = now_ms() + f.timeout_ms
+  var url = address
+  if issuer != "" {
+    let base = if issuer.ends_with("/") { issuer.slice(0, issuer.len() - 1) } else { issuer }
+    let page = get(base + "/.well-known/openid-configuration", f, end)
+    let read: Service? = json.decode(page.body)
+    let service = read ?? Service("", "")
+    if service.issuer != issuer {
+      no_keys("the service calls itself {shown(service.issuer)}, not {shown(issuer)}: write the issuer letter for letter")?
+    }
+    url = service.jwks_uri
+  }
+
+  let answer = get(url, f, end)
+  var list: List[Key] = []
+  for k in read_set(answer.body, f.rsa, f.max_keys).list {
+    if f.algorithms.contains(k.algorithm) {
+      list.push(k)
+    }
+  }
+  if list.len() == 0 {
+    no_keys("none of the keys is for {f.algorithms.join(", ")}")?
+  }
+  Got(list, keep_for(answer.header_of("Cache-Control") ?? "", f))
+}
+
+// One page, before `end`. Each address of a redirect is checked too.
+private fn get(url: String, f: Fetch, end: Int) -> http.Response! {
+  var at = url
+  for _hop in 0..f.redirects + 1 {
+    check_address(at, f)
+    let rest = end - now_ms()
+    let left = rest > 0 ? rest : 1
+    var ask = http.timeout(left).connect_timeout(left).max_size(f.max_size).without_redirecting().accept_json()
+    if f.ca_file != "" {
+      ask = ask.with_ca(f.ca_file)
+    }
+    let answer = ask.get(at)
+    if answer.code == 200 {
+      return answer
+    }
+    let to = answer.header_of("Location") ?? ""
+    if not answer.redirect() or to == "" {
+      no_keys("{shown(at)} answered {answer.code}")?
+    }
+    at = to
+  }
+  Unavailable("jwt: more than {f.redirects} redirects", {"reason": "keys"})
+}
+
+// How long to keep the keys, from the server's Cache-Control.
+private fn keep_for(cache_control: String, f: Fetch) -> Int {
+  var seconds = f.keep_seconds
+  for part in cache_control.lower().split(",") {
+    let word = part.trim()
+    if word == "no-store" or word == "no-cache" {
+      return f.least_seconds
+    }
+    if word.starts_with("max-age=") {
+      seconds = word.slice(8, word.len()).to_int() ?? f.keep_seconds
+    }
+  }
+  if seconds < f.least_seconds {
+    return f.least_seconds
+  }
+  seconds > f.most_seconds ? f.most_seconds : seconds
+}
+
+// ================================================================ other messages: JWS
+
+/*
+  Any bytes to sign (JWS, RFC 7515) or encrypt (JWE, RFC 7516), not only
+  claims:
+
+    let text = jwt.payload(body).sign(key)
+    let opened = jwt.open(text, key)
+*/
+type Payload {
+  data: Bytes
+  headers: List[Extra] = []
+  kind: String = ""
+  content: String = ""
+  aside: Bool = false
+  raw: Bool = false
+  with_key: Bool = false
+  more: Bytes = "".to_bytes()
+
+  // One more field in the protected header, of any kind.
+  fn header(self, name: String, value: Json) -> Payload {
+    var p = self
+    p.headers = put(p.headers, name, value)
+    p
+  }
+
+  // What the whole message is (`typ`).
+  fn typ(self, name: String) -> Payload {
+    var p = self
+    p.kind = name
+    p
+  }
+
+  // What the payload is (`cty`).
+  fn cty(self, name: String) -> Payload {
+    var p = self
+    p.content = name
+    p
+  }
+
+  // Leaves the payload out of what `sign` gives: the other side has it, and
+  // reads with `open_detached`.
+  fn detached(self) -> Payload {
+    var p = self
+    p.aside = true
+    p
+  }
+
+  // Signs the payload as it is, not in base64url (RFC 7797). With
+  // `detached()`, as banks and payment services ask for.
+  fn unencoded(self) -> Payload {
+    var p = self
+    p.raw = true
+    p
+  }
+
+  // Puts the public key in the header (`jwk`), in place of its name: for
+  // protocols where the reader sees the key for the first time, like ACME.
+  // `open` never trusts such a key.
+  fn embed_key(self) -> Payload {
+    var p = self
+    p.with_key = true
+    p
+  }
+
+  // Data that's protected with the encrypted payload, but can be read. For
+  // `encrypt_json` only.
+  fn beside(self, data: Bytes) -> Payload {
+    var p = self
+    p.more = data
+    p
+  }
+
+  // The compact form, three parts with dots between.
+  fn sign(self, key: Key) -> String! {
+    if self.raw and not self.aside {
+      bad_setting("an unencoded payload needs detached(), or the dots in it would be taken for the token's")?
+    }
+    let head = self.signing_header(key)
+    let signature = base64.url_encode(key.sign(self.signed(head))?)
+    let body = if self.aside { "" } else { base64.url_encode(self.data) }
+    "{head}.{body}.{signature}"
+  }
+
+  // The JSON form, signed by each of these keys: "flattened" for one,
+  // "general" for several.
+  fn sign_json(self, keys: List[Key]) -> String! {
+    if keys.len() == 0 {
+      bad_setting("there's no key to sign with")?
+    }
+    var out = jsonvalue.object()
+    if not self.aside {
+      let text = if self.raw { self.data.to_string() ?? "" } else { base64.url_encode(self.data) }
+      if self.raw and text.len() != self.data.len() {
+        bad_setting("an unencoded payload in JSON must be UTF-8 text")?
+      }
+      out = out.string("payload", text)
+    }
+
+    var signatures = jsonvalue.list()
+    for key in keys {
+      let head = self.signing_header(key)
+      let signature = base64.url_encode(key.sign(self.signed(head))?)
+      if keys.len() == 1 {
+        return out.string("protected", head).string("signature", signature).done().encode()
+      }
+      signatures = signatures.value(jsonvalue.object().string("protected", head).string("signature", signature).done())
+    }
+    out.value("signatures", signatures.done()).done().encode()
+  }
+
+  private fn signed(self, head: String) -> Bytes {
+    if self.raw {
+      return "{head}.".to_bytes() + self.data
+    }
+    "{head}.{base64.url_encode(self.data)}".to_bytes()
+  }
+
+  private fn signing_header(self, key: Key) -> String! {
+    var out = [Extra("alg", quoted(key.algorithm))]
+    if self.with_key {
+      out.push(Extra("jwk", key.jwk()?))
+    } else if key.id != "" {
+      out.push(Extra("kid", quoted(key.id)))
+    }
+    if self.raw {
+      out.push(Extra("b64", "false"))
+      out.push(Extra("crit", "[\"b64\"]"))
+    }
+    self.header_text(out)
+  }
+
+  // The header in base64url: these fields, then the payload's own.
+  private fn header_text(self, first: List[Extra]) -> String! {
+    var all = first
+    if self.kind != "" {
+      all.push(Extra("typ", quoted(self.kind)))
+    }
+    if self.content != "" {
+      all.push(Extra("cty", quoted(self.content)))
+    }
+    for x in self.headers {
+      if RESERVED.contains(x.name) {
+        bad_setting("the header {shown(x.name)} is written by this package")?
+      }
+      all.push(x)
+    }
+    base64.url_encode(object_text(all).to_bytes())
+  }
+
+  // ---------------------------------------------------------------- encrypting
+
+  // Encrypted with AES-256-GCM, in the compact form: five parts.
+  fn encrypt(self, lock: Lock) -> String! {
+    if self.more.len() > 0 {
+      bad_setting("only the JSON form can hold data beside the payload: use encrypt_json")?
+    }
+    let w = wrap(lock)
+    let head = self.header_text(lock_header(lock, w, true))
+    let c = closed(w.content_key, self.data, head)
+    "{head}.{base64.url_encode(w.encrypted)}.{c.iv}.{c.ciphertext}.{c.tag}"
+  }
+
+  // The JSON form, for each of these locks: "flattened" for one, "general"
+  // for several.
+  fn encrypt_json(self, locks: List[Lock]) -> String! {
+    if locks.len() == 0 {
+      bad_setting("there's no lock to encrypt with")?
+    }
+    var w = wrap(locks[0])
+    var recipients = jsonvalue.list()
+    if locks.len() > 1 {
+      let content_key = crypto.random_bytes(32)
+      for lock in locks {
+        w = wrap_this(lock, content_key)?
+        let header = jsonvalue.parse(object_text(lock_header(lock, w, false)))
+        let one = jsonvalue.object().value("header", header).string("encrypted_key", base64.url_encode(w.encrypted))
+        recipients = recipients.value(one.done())
+      }
+    }
+
+    let own = if locks.len() == 1 { lock_header(locks[0], w, true) } else { [Extra("enc", quoted(CONTENT))] }
+    let head = self.header_text(own)
+    let beside = base64.url_encode(self.more)
+    let c = closed(w.content_key, self.data, beside == "" ? head : "{head}.{beside}")
+    var out = jsonvalue.object().string("protected", head)
+    if locks.len() > 1 {
+      out = out.value("recipients", recipients.done())
+    } else if w.encrypted.len() > 0 {
+      out = out.string("encrypted_key", base64.url_encode(w.encrypted))
+    }
+    if beside != "" {
+      out = out.string("aad", beside)
+    }
+    out.string("iv", c.iv).string("ciphertext", c.ciphertext).string("tag", c.tag).done().encode()
+  }
+}
+
+// Header fields that are never the user's to write.
+let RESERVED = ["alg", "enc", "kid", "typ", "cty", "crit", "b64", "zip", "iv", "tag", "jwk"]
+
+// Any bytes, to sign or to encrypt.
+fn payload(data: Bytes) -> Payload {
+  Payload(data)
+}
+
+// A message that was checked or decrypted.
+type Opened {
+  payload: Bytes
+  algorithm: String
+  key_id: String
+  kind: String
+
+  // The whole header: only its protected part when there's another.
+  header: jsonvalue.Value
+
+  // Which signatures, or which recipient, it was: 0 for the first. The
+  // others didn't fit your keys.
+  fitting: List[Int]
+}
+
+// Limits for `open_with` and `decrypt_with`.
+type Rules {
+  // The longest text, in bytes, and the most signatures or recipients.
+  max_size: Int = 1048576
+  max_signatures: Int = 16
+
+  // Names in "crit" that your program looks at itself, in `header`.
+  critical: List[String] = []
+
+  // The payload, when it isn't in the message (`detached`).
+  payload: Bytes? = none
+}
+
+/*
+  Checks a signed message, compact or JSON, and gives what's in it. With
+  several signatures, one that fits your keys is enough, and `fitting` says
+  which do. Unauthorized when none does.
+*/
+fn open(text: String, keys: Keys) -> Opened! {
+  open_with(text, keys, Rules())
+}
+
+// `open` for a message without its payload.
+fn open_detached(text: String, data: Bytes, keys: Keys) -> Opened! {
+  open_with(text, keys, Rules(payload: data))
+}
+
+fn open_with(text: String, keys: Keys, rules: Rules) -> Opened! {
+  check_size(text, rules)
+  if not text.starts_with("\{") {
+    let p = split(text)
+    return check_signed([Signature(p.head, jsonvalue.empty_object(), p.signature)], p.body, keys, rules)
+  }
+
+  let tree = read_object(text)
+  var list: List[Signature] = []
+  match tree.get("signatures") {
+    some(several) -> {
+      if tree.has("signature") or tree.has("protected") or tree.has("header") {
+        refuse("malformed", "the message has both one signature and several")?
+      }
+      for item in several.items() {
+        list.push(signature_from(item))
+      }
+    }
+    none -> list.push(signature_from(tree))
+  }
+  if list.len() == 0 or list.len() > rules.max_signatures {
+    refuse("malformed", "the message has {list.len()} signatures: 1 to {rules.max_signatures} are read")?
+  }
+  check_signed(list, text_of(tree, "payload"), keys, rules)
+}
+
+// A signature of a message: its protected header, as it was signed, the
+// other one, and itself.
+private type Signature {
+  head: String
+  others: jsonvalue.Value
+  signature: String
+}
+
+private fn signature_from(v: jsonvalue.Value) -> Signature {
+  Signature(text_of(v, "protected"), v.get("header") ?? jsonvalue.empty_object(), text_of(v, "signature"))
+}
+
+private fn check_signed(list: List[Signature], body: String, keys: Keys, rules: Rules) -> Opened! {
+  if list.len() == 1 {
+    return check_one(list[0], body, keys, rules)
+  }
+  var good: List[Opened] = []
+  var fitting: List[Int] = []
+  for i in 0..list.len() {
+    match check_one(list[i], body, keys, rules) {
+      ok(o) -> {
+        good.push(o)
+        fitting.push(i)
+      }
+      err(e) -> match e.kind {
+        Unavailable -> return e
+        _ -> {}
+      }
+    }
+  }
+  if good.len() == 0 {
+    refuse("signature", "none of the {list.len()} signatures fits")?
+  }
+
+  var opened = good[0]
+  opened.fitting = fitting
+  for o in good {
+    if o.payload != opened.payload {
+      refuse("malformed", "the signatures are of different payloads (\"b64\")")?
+    }
+  }
+  opened
+}
+
+private fn check_one(s: Signature, body: String, keys: Keys, rules: Rules) -> Opened! {
+  // "alg" counts only where the signature protects it.
+  if s.head == "" {
+    refuse("algorithm", "the message has no protected header, so anyone could have changed its algorithm")?
+  }
+  let head = read_object(text_in(s.head)?)
+  check_apart(head, s.others)
+  check_critical(head, s.others, rules.critical, true)
+  let alg = text_of(head, "alg")
+  if not ALGORITHMS.contains(alg) and alg != "Ed25519" {
+    refuse("algorithm", "the message says it's signed with {shown(alg)}, which isn't accepted")?
+  }
+  let named = text_of(head, "kid")
+  let kid = if named != "" { named } else { text_of(s.others, "kid") }
+
+  let raw = (head.get("b64") ?? jsonvalue.bool(true)).equals(jsonvalue.bool(false))
+  var data = "".to_bytes()
+  match rules.payload {
+    some(given) -> {
+      if body != "" {
+        refuse("malformed", "the message has its payload: use open")?
+      }
+      data = given
+    }
+    none -> {
+      data = if raw { body.to_bytes() } else { bytes_in(body)? }
+    }
+  }
+  let signed = if raw { "{s.head}.".to_bytes() + data } else { "{s.head}.{base64.url_encode(data)}".to_bytes() }
+
+  let fitting = keys.matching(alg, kid)
+  if fitting.len() == 0 {
+    refuse("key", "no key is for the algorithm {shown(alg)} and the name {shown(kid)}")?
+  }
+  if not signed_by_one(fitting, alg, signed, bytes_in(s.signature)?) {
+    refuse("signature", "the signature isn't right: another key signed the message, or it was changed")?
+  }
+  Opened(data, alg, kid, text_of(head, "typ"), head, [0])
+}
+
+// The same name in both headers would let one hide the other (RFC 7515, 4).
+private fn check_apart(a: jsonvalue.Value, b: jsonvalue.Value) -> ! {
+  for name in b.keys() {
+    if a.has(name) {
+      refuse("malformed", "the header {shown(name)} is written twice")?
+    }
+  }
+}
+
+// "crit" names what a reader must understand: here "b64", when signing, and
+// what the program says it looks at.
+private fn check_critical(head: jsonvalue.Value, others: jsonvalue.Value, understood: List[String], signing: Bool) -> ! {
+  if others.has("crit") or others.has("b64") {
+    refuse("critical", "\"crit\" and \"b64\" must be in the protected header")?
+  }
+  var names: List[String] = []
+  match head.get("crit") {
+    some(v) -> {
+      for item in v.items() {
+        names.push(item.as_string() ?? "")
+      }
+      if names.len() == 0 {
+        refuse("critical", "\"crit\" isn't a list of names")?
+      }
+    }
+    none -> {}
+  }
+
+  for name in names {
+    let known = signing and name == "b64" or understood.contains(name)
+    if not known or not head.has(name) {
+      refuse("critical", "the message needs {shown(name)} understood (\"crit\"), and it isn't here")?
+    }
+  }
+  if head.has("b64") and not names.contains("b64") {
+    refuse("critical", "\"b64\" must be in \"crit\"")?
+  }
+}
+
+// ================================================================ encryption: JWE
+
+// The one way payloads are encrypted here: AES-256-GCM.
+let CONTENT = "A256GCM"
+
+/*
+  A key for encryption. `a256gcm` and `a256gcmkw` have one secret of 32
+  bytes, for who encrypts and who decrypts. `rsa_oaep` has someone else's
+  public key: it only encrypts, and only they can read it.
+*/
+type Lock {
+  algorithm: String
+  id: String = ""
+
+  #[Sensitive]
+  secret: Bytes = "".to_bytes()
+  public_text: String = ""
+
+  // The same with a name, which messages carry as `kid`.
+  fn named(self, id: String) -> Lock {
+    var l = self
+    l.id = id
+    l
+  }
+
+  fn is_secret(self) -> Bool {
+    self.public_text == ""
+  }
+}
+
+// A content key, how it's sent, and what to open that with.
+private type Wrapped {
+  content_key: Bytes
+  encrypted: Bytes
+  iv: Bytes
+  tag: Bytes
+}
+
+// A new key for one message, itself encrypted; "dir" uses the secret.
+private fn wrap(lock: Lock) -> Wrapped! {
+  if lock.algorithm == "dir" {
+    let empty = "".to_bytes()
+    return Wrapped(lock.secret, empty, empty, empty)
+  }
+  wrap_this(lock, crypto.random_bytes(32))
+}
+
+private fn wrap_this(lock: Lock, content_key: Bytes) -> Wrapped! {
+  let empty = "".to_bytes()
+  if lock.algorithm == "dir" {
+    bad_key("a256gcm encrypts with the secret itself, so for one reader: use a256gcmkw for several")?
+  }
+  if not lock.is_secret() {
+    return Wrapped(content_key, crypto.rsa_encrypt(lock.public_text, content_key)?, empty, empty)
+  }
+  let iv = crypto.random_bytes(12)
+  let sealed = crypto.aes256_gcm_seal(lock.secret, iv, content_key, empty)
+  Wrapped(content_key, sealed.slice(0, 32), iv, sealed.slice(32, 48))
+}
+
+// The key of a message's content; none when it isn't for this lock.
+private fn unwrap(lock: Lock, encrypted: Bytes, iv: Bytes, tag: Bytes) -> Bytes? {
+  if lock.algorithm == "dir" {
+    return encrypted.len() == 0 ? lock.secret : none
+  }
+  if encrypted.len() != 32 or iv.len() != 12 or tag.len() != 16 {
+    return none
+  }
+  crypto.aes256_gcm_open(lock.secret, iv, encrypted + tag, "".to_bytes())
+}
+
+// A payload encrypted: the parts, in base64url.
+private type Closed {
+  iv: String
+  ciphertext: String
+  tag: String
+}
+
+/*
+  A lock from 32 secret bytes, `crypto.random_bytes(32)`, that encrypts the
+  message itself (`dir`, `A256GCM`). Change it before four billion messages.
+*/
+fn a256gcm(secret: Bytes) -> Lock! {
+  secret_lock("dir", secret)
+}
+
+// The same, with a new key for each message, encrypted with the secret
+// (`A256GCMKW`): a little longer, and good for several readers.
+fn a256gcmkw(secret: Bytes) -> Lock! {
+  secret_lock("A256GCMKW", secret)
+}
+
+private fn secret_lock(algorithm: String, secret: Bytes) -> Lock! {
+  if secret.len() != 32 {
+    bad_key("a secret for AES-256 has 32 bytes, and this has {secret.len()}: make one with crypto.random_bytes(32)")?
+  }
+  Lock(algorithm: algorithm, secret: secret)
+}
+
+/*
+  A lock from someone's RSA public key (PEM), or its certificate: only they
+  can read what it encrypts (`RSA-OAEP`). It can't decrypt: std/crypto has
+  no RSA decryption.
+*/
+fn rsa_oaep(pem: String) -> Lock! {
+  let k = rs256(pem).public()
+  Lock(algorithm: "RSA-OAEP", public_text: k.public_text)
+}
+
+/*
+  A lock from a JSON Web Key: a secret for "A256GCM", "dir" or "A256GCMKW",
+  or an RSA key for "RSA-OAEP", of which only the public half is used.
+*/
+fn lock_jwk(text: String) -> Lock! {
+  let read: RawJwk? = json.decode(text)
+  let j = match read {
+    some(j) -> j
+    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": "key"})
+  }
+  if (j.use ?? "enc") != "enc" {
+    bad_key("the key is for {shown(j.use ?? "")}, not for encrypting (\"use\")")?
+  }
+
+  let secret = unpack(j.k ?? "") ?? "".to_bytes()
+  let lock = match "{j.kty} {j.alg ?? ""}" {
+    "oct dir" -> a256gcm(secret)
+    "oct A256GCM" -> a256gcm(secret)
+    "oct A256GCMKW" -> a256gcmkw(secret)
+    "RSA RSA-OAEP" -> {
+      let pem = x509.pem("RSA PUBLIC KEY", sequence([integer(part(j.n, "n")?), integer(part(j.e, "e")?)]))
+      rsa_oaep(pem)
+    }
+    _ -> {
+      let no: Lock! = Invalid("jwt: keys of the kind {shown(j.kty)} for {shown(j.alg ?? "")} can't encrypt here: there are A256GCM, A256GCMKW and RSA-OAEP", {"reason": "key"})
+      no
+    }
+  }
+  lock.named(j.kid ?? "")
+}
+
+// The header fields of a lock; `whole`: with "enc", which is in the shared
+// header when there are several recipients.
+private fn lock_header(lock: Lock, w: Wrapped, whole: Bool) -> List[Extra] {
+  var out = [Extra("alg", quoted(lock.algorithm))]
+  if whole {
+    out.push(Extra("enc", quoted(CONTENT)))
+  }
+  if lock.id != "" {
+    out.push(Extra("kid", quoted(lock.id)))
+  }
+  if w.iv.len() > 0 {
+    out.push(Extra("iv", quoted(base64.url_encode(w.iv))))
+    out.push(Extra("tag", quoted(base64.url_encode(w.tag))))
+  }
+  out
+}
+
+private fn closed(key: Bytes, data: Bytes, aad: String) -> Closed {
+  let iv = crypto.random_bytes(12)
+  let sealed = crypto.aes256_gcm_seal(key, iv, data, aad.to_bytes())
+  let n = data.len()
+  Closed(base64.url_encode(iv), base64.url_encode(sealed.slice(0, n)), base64.url_encode(sealed.slice(n, n + 16)))
+}
+
+/*
+  Decrypts a message, compact or JSON, with one of these locks:
+
+    let opened = jwt.decrypt(text, [lock])
+
+  Every failure is Unauthorized, and "decrypt" says no more than that it
+  isn't for these locks or was changed.
+*/
+fn decrypt(text: String, locks: List[Lock]) -> Opened! {
+  decrypt_with(text, locks, Rules())
+}
+
+fn decrypt_with(text: String, locks: List[Lock], rules: Rules) -> Opened! {
+  check_size(text, rules)
+  if not text.starts_with("\{") {
+    return open_compact(text, locks, rules.critical)
+  }
+
+  let tree = read_object(text)
+  let head = text_of(tree, "protected")
+  let shared = tree.get("unprotected") ?? jsonvalue.empty_object()
+  var recipients = [tree]
+  match tree.get("recipients") {
+    some(several) -> {
+      if tree.has("header") or tree.has("encrypted_key") {
+        refuse("malformed", "the message has both one recipient and several")?
+      }
+      recipients = several.items()
+    }
+    none -> {}
+  }
+  if recipients.len() == 0 or recipients.len() > rules.max_signatures {
+    refuse("malformed", "the message has {recipients.len()} recipients: 1 to {rules.max_signatures} are read")?
+  }
+
+  let beside = text_of(tree, "aad")
+  let sealed = Sealed(
+    head: head,
+    aad: if beside == "" { head } else { "{head}.{beside}" },
+    iv: text_of(tree, "iv"),
+    ciphertext: text_of(tree, "ciphertext"),
+    tag: text_of(tree, "tag")
+  )
+  for i in 0..recipients.len() {
+    var others = recipients[i].get("header") ?? jsonvalue.empty_object()
+    check_apart(shared, others)
+    for name in shared.keys() {
+      others = others.with(name, shared.get(name) ?? jsonvalue.string(""))
+    }
+    let got = open_sealed(sealed, others, text_of(recipients[i], "encrypted_key"), locks, rules.critical)
+    match got {
+      some(o) -> {
+        var opened = o
+        opened.fitting = [i]
+        return opened
+      }
+      none -> {}
+    }
+  }
+  not_opened()
+}
+
+// The parts of an encrypted message that all its recipients share.
+private type Sealed {
+  head: String
+  aad: String
+  iv: String
+  ciphertext: String
+  tag: String
+}
+
+private fn not_opened() -> Opened! {
+  Unauthorized("jwt: the message can't be decrypted: it's for another key, or it was changed", {"reason": "decrypt"})
+}
+
+private fn open_compact(text: String, locks: List[Lock], critical: List[String]) -> Opened! {
+  var parts: List[String] = []
+  var rest = text
+  for _i in 0..4 {
+    let dot = rest.find(".") ?? -1
+    if dot < 0 {
+      refuse("malformed", "the message isn't five parts with dots between, so it isn't encrypted")?
+    }
+    parts.push(rest.slice(0, dot))
+    rest = rest.slice(dot + 1, rest.len())
+  }
+  let sealed = Sealed(parts[0], parts[0], parts[2], parts[3], rest)
+  let got = open_sealed(sealed, jsonvalue.empty_object(), parts[1], locks, critical)
+  match got {
+    some(o) -> o
+    none -> not_opened()
+  }
+}
+
+// The message opened with one of the locks; none when none of them does.
+private fn open_sealed(s: Sealed, others: jsonvalue.Value, encrypted: String, locks: List[Lock], critical: List[String]) -> Opened?! {
+  let head = read_object(text_in(s.head)?)
+  check_apart(head, others)
+  check_critical(head, others, critical, false)
+  if text_of(head, "enc") != CONTENT {
+    refuse("algorithm", "the message is encrypted with {shown(text_of(head, "enc"))}: only A256GCM is read")?
+  }
+  if head.has("zip") or others.has("zip") {
+    refuse("algorithm", "the message is compressed (\"zip\"), which gives away what's in it (RFC 8725, 3.6)")?
+  }
+
+  let alg = either(head, others, "alg")
+  let kid = either(head, others, "kid")
+  let iv = bytes_in(s.iv)
+  let tag = bytes_in(s.tag)
+  let ciphertext = bytes_in(s.ciphertext)
+  if iv.len() != 12 or tag.len() != 16 {
+    return none
+  }
+  for lock in locks {
+    let named = lock.id == "" or kid == "" or lock.id == kid
+    if not lock.is_secret() or lock.algorithm != alg or not named {
+      continue
+    }
+    let key = unwrap(lock, bytes_in(encrypted)?, bytes_in(either(head, others, "iv"))?, bytes_in(either(head, others, "tag"))?)
+    match key {
+      some(k) -> {
+        if k.len() == 32 {
+          match crypto.aes256_gcm_open(k, iv, ciphertext + tag, s.aad.to_bytes()) {
+            some(data) -> return Opened(data, alg, kid, either(head, others, "typ"), head, [0])
+            none -> {}
+          }
+        }
+      }
+      none -> {}
+    }
+  }
+  none
+}
+
+private fn either(a: jsonvalue.Value, b: jsonvalue.Value, name: String) -> String {
+  let first = text_of(a, name)
+  first != "" ? first : text_of(b, name)
+}
+
+// ================================================================ small helpers
+
+// A signed token in parts: `signed` is what the signature is of.
+private type Parts {
+  head: String
+  body: String
+  signature: String
+  signed: Bytes
+}
+
+private fn split(token: String) -> Parts! {
+  let first = token.find(".") ?? -1
+  let rest = token.slice(first + 1, token.len())
+  let second = rest.find(".") ?? -1
+  if first < 0 or second < 0 or rest.slice(second + 1, rest.len()).contains(".") {
+    refuse("malformed", "the token isn't three parts with dots between")?
+  }
+  let end = first + 1 + second
+  Parts(token.slice(0, first), rest.slice(0, second), token.slice(end + 1, token.len()), token.slice(0, end).to_bytes())
+}
+
+// What this package reads in a token's header.
+private type Header {
+  alg: String
+  kid: String?
+  typ: String?
+  crit: List[String]?
+}
+
+private fn read_header(part: String) -> Header! {
+  let read: Header? = json.decode(text_in(part)?)
+  match read {
+    some(h) -> h
+    none -> Unauthorized("jwt: the token's header isn't a JSON object with \"alg\"", {"reason": "malformed"})
+  }
+}
+
+// The bytes in a part; a failure when it isn't base64url.
+private fn bytes_in(part: String) -> Bytes! {
+  match decoded(part) {
+    some(b) -> b
+    none -> Unauthorized("jwt: a part isn't base64url", {"reason": "malformed"})
+  }
+}
+
+private fn text_in(part: String) -> String! {
+  match bytes_in(part).to_string() {
+    some(text) -> text
+    none -> Unauthorized("jwt: a part isn't UTF-8 text", {"reason": "malformed"})
+  }
+}
+
+// Whether one of the keys made the signature. A key for another algorithm
+// than the header's never counts, whoever gave it.
+private fn signed_by_one(keys: List[Key], alg: String, data: Bytes, signature: Bytes) -> Bool {
+  for k in keys {
+    if same_algorithm(alg, k.algorithm) and k.verify(data, signature) {
+      return true
+    }
+  }
+  false
+}
+
+// Whether `kind` is one of the types: capitals don't matter, and
+// "application/" may be left out (RFC 7515, 4.1.9).
+private fn has_type(types: List[String], kind: String) -> Bool {
+  let k = media_type(kind)
+  for t in types {
+    if media_type(t) == k {
+      return true
+    }
+  }
+  false
+}
+
+private fn media_type(name: String) -> String {
+  let low = name.lower()
+  low.starts_with("application/") ? low.slice(12, low.len()) : low
+}
+
+private fn check_size(text: String, rules: Rules) -> ! {
+  if text.len() > rules.max_size {
+    refuse("too_large", "the message has {text.len()} bytes, more than {rules.max_size}")?
+  }
+}
+
+// A JSON object, with no name twice in it.
+private fn read_object(text: String) -> jsonvalue.Value! {
+  let tree = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 32)) catch e {
+    return Unauthorized("jwt: the message isn't good JSON: {e.message}", {"reason": "malformed"})
+  }
+  if not tree.is_object() {
+    refuse("malformed", "the message isn't a JSON object")?
+  }
+  tree
+}
+
+// A member that's text, "" when it's missing or something else.
+private fn text_of(tree: jsonvalue.Value, name: String) -> String {
+  (tree.get(name) ?? jsonvalue.string("")).as_string() ?? ""
+}
+
+private fn object_text(list: List[Extra]) -> String {
+  var parts: List[String] = []
+  for x in list {
+    parts.push("{quoted(x.name)}:{x.text}")
+  }
+  "\{{parts.join(",")}\}"
+}
+
+// What each of the 256 bytes is worth in base64url, as a letter counted from
+// "0"; "p" (64) for what isn't one. Text, because a List here would be made
+// again at each use.
+let LETTERS = "pppppppppppppppppppppppppppppppppppppppppppppnppdefghijklmppppppp0123456789:;<=>?@ABCDEFGHIppppopJKLMNOPQRSTUVWXYZ[\\]^_`abcppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp"
+
+/*
+  The bytes in base64url text, written the one way there is: no "=", no
+  spaces or line ends, and no bits left over. Otherwise one token could be
+  written in several ways, and a list of refused tokens would miss some.
+
+  It's four times faster than std/base64, which takes the same time whatever
+  the text is. Everybody may read a token, so that isn't needed here: secrets
+  go through `unpack`.
+*/
+private fn decoded(text: String) -> Bytes? {
+  let n = text.len()
+  var out: List[Byte] = []
+  var seen = 0
+  var i = 0
+  while i + 3 < n {
+    let a = LETTERS.byte(text.byte(i)) - 48
+    let b = LETTERS.byte(text.byte(i + 1)) - 48
+    let c = LETTERS.byte(text.byte(i + 2)) - 48
+    let d = LETTERS.byte(text.byte(i + 3)) - 48
+    seen = seen | a | b | c | d
+    let v = a << 18 | b << 12 | c << 6 | d
+    out.push(v >> 16 & 255)
+    out.push(v >> 8 & 255)
+    out.push(v & 255)
+    i += 4
+  }
+
+  // Two letters more are one byte, three are two; one alone is nothing.
+  if n - i == 1 {
+    return none
+  }
+  if n - i >= 2 {
+    let a = LETTERS.byte(text.byte(i)) - 48
+    let b = LETTERS.byte(text.byte(i + 1)) - 48
+    let c = if n - i == 3 { LETTERS.byte(text.byte(i + 2)) - 48 } else { 0 }
+    seen = seen | a | b | c
+    let v = a << 10 | b << 4 | c >> 2
+    out.push(v >> 8 & 255)
+    if n - i == 3 {
+      out.push(v & 255)
+    }
+    if n - i == 2 and b & 15 != 0 or c & 3 != 0 {
+      return none
+    }
+  }
+  if seen >= 64 {
+    return none
+  }
+  out.to_bytes()
+}
+
+// The same for a secret, by std/base64, which skips some spaces and leaves
+// bits over.
+private fn unpack(text: String) -> Bytes? {
+  if not is_strict(text) {
+    return none
+  }
+  base64.url_decode(text)
+}
+
+private fn is_strict(text: String) -> Bool {
+  let n = text.len()
+  if n == 0 {
+    return true
+  }
+  let c = text.byte(n - 1)
+  let value = if c >= 65 and c <= 90 { c - 65 } else if c >= 97 and c <= 122 { c - 71 } else if c >= 48 and c <= 57 { c + 4 } else { 62 + (c == 95 ? 1 : 0) }
+  if n % 4 == 1 or c == 61 or text.contains(" ") or text.contains("\n") or text.contains("\r") {
+    return false
+  }
+  n % 4 == 0 or n % 4 == 3 and value % 4 == 0 or n % 4 == 2 and value % 16 == 0
+}
+
+// A value as JSON: text in quotes, with what needs it escaped.
+private fn quoted(value: Json) -> String {
+  value
+}
+
+private fn one_byte(n: Int) -> Bytes {
+  Bytes.from_list([n]) ?? "".to_bytes()
+}
+
+private fn without_zeros(b: Bytes) -> Bytes {
+  var i = 0
+  while i < b.len() - 1 and b.byte(i) == 0 {
+    i += 1
+  }
+  b.slice(i, b.len())
+}
+
+// DER, for x509 to read: a positive whole number, and a sequence.
+private fn integer(b: Bytes) -> Bytes {
+  let n = without_zeros(b)
+  x509.write_der(0x02, n.byte(0) >= 128 ? one_byte(0) + n : n)
+}
+
+private fn sequence(parts: List[Bytes]) -> Bytes {
+  var all = "".to_bytes()
+  for p in parts {
+    all = all + p
+  }
+  x509.write_der(0x30, all)
+}
+
+private fn seconds_of(when: time.Time) -> Int {
+  when.ns / 1_000_000_000
+}
+
+private fn now_seconds() -> Int {
+  seconds_of(time.now())
+}
+
+private fn now_ms() -> Int {
+  time.now().ns / 1_000_000
+}
