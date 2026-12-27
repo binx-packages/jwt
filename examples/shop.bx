@@ -1,0 +1,62 @@
+/*
+  shop.bx: a Montreal café whose orders need a token.
+
+    binx run shop.bx            shows the answers, without a server
+    binx run shop.bx serve      then: curl -X POST localhost:8080/sign-in
+                                      curl -H "Authorization: Bearer ..." localhost:8080/orders
+*/
+
+import http
+import jwt
+import os
+
+type Session {
+  user: Int
+  city: String = "Montreal"
+}
+
+type Shop {
+  key: jwt.Key
+
+  fn routes(self) -> http.Routes {
+    // Protected in three lines: the rules, the routes, and the filter.
+    let auth = jwt.guard(self.key).issuer("https://shop.example").audience("shop").log(note)
+    let orders = http.routes().get("/orders", list_orders).around(auth.protect)
+    http.routes().post("/sign-in", self.sign_in).group("", orders)
+  }
+
+  // Who it is was checked before this, with a password or a passkey.
+  fn sign_in(self, _req: http.Request) -> http.Response! {
+    let session = Session(user: 42, city: "Laval")
+    http.text(jwt.claims(session).issuer("https://shop.example").audience("shop").expires_in(900).sign(self.key)?)
+  }
+}
+
+fn list_orders(req: http.Request) -> http.Response! {
+  let session: Session = jwt.user(req)
+  http.text("the orders of {session.user}, from {session.city}")
+}
+
+// The program's log says why; the visitor only gets a 401.
+fn note(e: Error) {
+  print("  log: {e.message}")
+}
+
+fn show(app: http.Routes, token: String) {
+  let answer = app.answer(http.incoming("GET", "/orders").with_header("Authorization", "Bearer {token}"))
+  print("{answer.code} {answer.body}")
+}
+
+fn main() -> ! {
+  // A real shop keeps its key: jwt.hs256(env.get("JWT_SECRET") ?? "")
+  let app = Shop(jwt.generate("HS256")?).routes()
+  if os.args().contains("serve") {
+    app.serve(8080)?
+    return
+  }
+
+  let token = app.answer(http.incoming("POST", "/sign-in")).body
+  show(app, token)
+  show(app, token.slice(0, token.len() - 4) + "AAAA")
+  show(app, "")
+}

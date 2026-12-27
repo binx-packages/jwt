@@ -1,0 +1,11 @@
+{
+  "name": "jwt_examples",
+  "dependencies": {
+    "jwt": ".."
+  },
+  "permissions": {
+    "jwt": [
+      "network"
+    ]
+  }
+}
