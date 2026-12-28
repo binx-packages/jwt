@@ -4,6 +4,7 @@
 
 import base64
 import crypto
+import json
 import jsonvalue
 import jwt
 import time
@@ -73,7 +74,7 @@ fn test_every_claim() -> ! {
     .id("t-1")
     .claim("roles", ["admin", "clerk"])
     .header("region", "qc")
-    .typ("at+jwt")
+    .typ(jwt.AccessToken)
     .at(now())
     .sign(key()?.named("2027"))
   assert_eq(
@@ -91,7 +92,9 @@ fn test_every_claim() -> ! {
   assert_eq(t.issued_at ?? 0, NOW)
   assert_eq(t.key_id, "2027")
   assert_eq(t.kind, "at+jwt")
-  assert_eq(t.algorithm, "HS256")
+  assert_eq(t.token_type(), jwt.AccessToken)
+  assert_eq(t.encryption, none)
+  assert_eq(t.algorithm, jwt.HS256)
   assert_eq((t.claim("roles") ?? jsonvalue.int(0)).encode(), "[\"admin\",\"clerk\"]")
   assert_eq(t.text("city"), "Montreal")
   assert_eq(t.text("user"), "")
@@ -164,7 +167,7 @@ fn test_claims_that_are_refused() -> ! {
   not_made(jwt.claims({"a": 1}).claim("aud", 5).sign(k), "a standard claim has the wrong kind")
   not_made(jwt.claims({"a": 1}).expires_in(-5).sign(k), "can't last -5 seconds")
   not_made(jwt.claims({"a": 1}).header("alg", "none").sign(k), "the header \"alg\" is written by this package")
-  not_made(jwt.sign({"a": 1}, jwt.generate("ES256").public()?), "only the private key signs")
+  not_made(jwt.sign({"a": 1}, jwt.generate(jwt.ES256).public()?), "only the private key signs")
 }
 
 // ================================================================ the text of a token
@@ -216,15 +219,15 @@ fn test_headers() -> ! {
 
 fn test_a_key_in_the_header_is_not_used() -> ! {
   // CVE-2018-0114: the token brings the key that fits it.
-  let theirs = jwt.generate("ES256")
+  let theirs = jwt.generate(jwt.ES256)
   let token = jwt.payload("\{\"exp\":9999999999\}".to_bytes()).embed_key().sign(theirs)
   assert(token.len() > 300)
-  assert_eq(why(jwt.guard(jwt.generate("ES256")).verify(token)), "signature")
+  assert_eq(why(jwt.guard(jwt.generate(jwt.ES256)).verify(token)), "signature")
 }
 
 fn test_a_public_key_is_no_secret() -> ! {
   // CVE-2015-9235: an HS256 token signed with the text of the public key.
-  let ours = jwt.generate("RS256")
+  let ours = jwt.generate(jwt.RS256)
   let start = "{base64.url_encode("\{\"alg\":\"HS256\"\}".to_bytes())}.{base64.url_encode("\{\"exp\":9999999999\}".to_bytes())}"
   let mac = crypto.hmac_sha256(ours.pem().to_bytes(), start.to_bytes())
   assert_eq(why(jwt.guard(ours).verify("{start}.{base64.url_encode(mac)}")), "key")
@@ -337,11 +340,27 @@ fn test_types() -> ! {
   assert_eq(why(g.verify(typed("jwt")?)), "taken")
   assert_eq(why(g.verify(typed("application/at+jwt")?)), "taken")
   assert_eq(why(g.verify(typed("logout+jwt")?)), "type")
-  let access = g.typ("at+jwt")
+  let access = g.typ(jwt.AccessToken)
   assert_eq(why(access.verify(typed("AT+JWT")?)), "taken")
   assert_eq(why(access.verify(typed("JWT")?)), "type")
   assert_eq(why(access.verify(typed("")?)), "type")
-  assert_eq(why(access.typ("JWT").verify(typed("JWT")?)), "taken")
+  assert_eq(why(access.typ(jwt.Jwt).verify(typed("JWT")?)), "taken")
+
+  // One of your own, in any letters; and no type first, then another.
+  let order = g.typ(jwt.OtherType("order+jwt"))
+  assert_eq(why(order.verify(typed("application/Order+JWT")?)), "taken")
+  assert_eq(why(order.verify(typed("JWT")?)), "type")
+  let either = g.typ(jwt.NoType).typ(jwt.AccessToken)
+  assert_eq(why(either.verify(typed("")?)), "taken")
+  assert_eq(why(either.verify(typed("at+jwt")?)), "taken")
+  assert_eq(why(either.verify(typed("JWT")?)), "type")
+
+  // Each kind, written and read.
+  for kind in [jwt.NoType, jwt.Jwt, jwt.AccessToken, jwt.LogoutToken, jwt.DpopProof, jwt.SecurityEvent, jwt.OtherType("order+jwt")] {
+    let token = jwt.claims({"a": 1}).typ(kind).sign(key()?)
+    assert_eq(jwt.unverified(token).token_type(), kind)
+    assert_eq(jwt.guard(key()?).typ(kind).verify(token).kind, kind.text())
+  }
 }
 
 fn test_scopes() -> ! {
@@ -366,7 +385,20 @@ fn test_a_check_of_your_own() -> ! {
     }
   })
   assert_eq(why(g.verify(jwt.claims({"a": 1}).id("t-3").sign(key()?)?)), "taken")
-  assert_eq(why(g.verify(jwt.claims({"a": 1}).id("t-2").sign(key()?)?)), "signed_out")
+  let back = jwt.claims({"a": 1}).id("t-2").sign(key()?)
+  assert_eq(why(g.verify(back)), "signed_out")
+
+  // A program tells the package's reasons from its own.
+  assert_eq(reason_of(g.verify(back)), jwt.OtherReason)
+  assert_eq(reason_of(g.verify("a.b")), jwt.Malformed)
+  assert_eq(reason_of(g.at(time.from_unix(4_000_000_000)).verify(back)), jwt.Expired)
+}
+
+private fn reason_of(t: jwt.Token!) -> jwt.Reason? {
+  match t {
+    ok(_) -> none
+    err(e) -> jwt.reason(e)
+  }
 }
 
 fn test_claims_that_do_not_fit_the_type() -> ! {
@@ -379,19 +411,35 @@ fn test_claims_that_do_not_fit_the_type() -> ! {
 }
 
 fn test_unverified_says_what_a_token_says() -> ! {
-  let token = jwt.claims({"a": 1}).issuer("https://shop.example").sign(jwt.generate("EdDSA").named("k1"))
+  let token = jwt.claims({"a": 1}).issuer("https://shop.example").sign(jwt.generate(jwt.EdDSA).named("k1"))
   let t = jwt.unverified(token)
-  assert_eq([t.issuer, t.key_id, t.algorithm, t.kind], ["https://shop.example", "k1", "EdDSA", "JWT"])
+  assert_eq([t.issuer, t.key_id, t.alg, t.kind], ["https://shop.example", "k1", "EdDSA", "JWT"])
+  assert_eq(t.algorithm, jwt.EdDSA)
+  let unsigned = jwt.unverified("{base64.url_encode("\{\"alg\":\"none\"\}".to_bytes())}.e30.")
+  assert_eq(unsigned.algorithm, none)
+  assert_eq(unsigned.alg, "none")
+  assert_eq(unsigned.token_type(), jwt.NoType)
   assert_eq(why(jwt.unverified("a.b.c")), "malformed")
   jwt.guard(key()?).ready()
 }
 
 // The header may call Ed25519's algorithm by its newer name (RFC 9864).
 fn test_the_newer_name_of_eddsa() -> ! {
-  let k = jwt.generate("EdDSA")
+  let k = jwt.generate(jwt.EdDSA)
   let start = "{base64.url_encode("\{\"alg\":\"Ed25519\"\}".to_bytes())}.{base64.url_encode("\{\"exp\":9999999999\}".to_bytes())}"
   let token = "{start}.{base64.url_encode(k.sign(start.to_bytes())?)}"
-  assert_eq(jwt.guard(k).verify(token).algorithm, "Ed25519")
+  assert_eq(jwt.guard(k).verify(token).algorithm, jwt.EdDSA)
+  assert_eq(jwt.guard(k).verify(token).alg, "Ed25519")
+}
+
+// A request keeps its token as JSON between a filter and its route: jwks
+// does.
+fn test_a_token_goes_through_json() -> ! {
+  for kind in [jwt.AccessToken, jwt.OtherType("order+jwt")] {
+    let token = jwt.guard(key()?).typ(kind).verify(jwt.claims({"a": 1}).typ(kind).subject("ana").sign(key()?)?)
+    let back: jwt.Token? = json.decode(json.encode(token))
+    assert_eq(back, token)
+  }
 }
 
 fn test_base64url_is_read_the_same_as_std_does() {

@@ -79,12 +79,13 @@ fn test_a_function_for_each_algorithm() -> ! {
     jwt.es512(crypto.p521_generate())?,
     jwt.eddsa(x509.generate_ed25519().pem())?
   ]
-  var names: List[String] = []
+  var names: List[jwt.Algorithm] = []
   for k in keys {
     names.push(k.algorithm)
     assert(k.verify(hello(), k.sign(hello())?))
   }
   assert_eq(names, jwt.ALGORITHMS)
+  assert_eq(names, jwt.Algorithm.all())
 }
 
 fn test_a_certificate_has_a_public_key() -> ! {
@@ -96,7 +97,7 @@ fn test_a_certificate_has_a_public_key() -> ! {
   // In a JSON Web Key it must be for that very key.
   let jwk = k.jwk().replace("\{", "\{\"x5c\":[\"{base64.encode(cert.der)}\"],")
   assert(jwt.jwk(jwk).verify(hello(), jwt.es256(own.pem()).sign(hello())?))
-  let other = jwt.generate("ES256").jwk().replace("\{", "\{\"x5c\":[\"{base64.encode(cert.der)}\"],")
+  let other = jwt.generate(jwt.ES256).jwk().replace("\{", "\{\"x5c\":[\"{base64.encode(cert.der)}\"],")
   says(jwt.jwk(other), "is for another key")
   says(jwt.jwk(k.jwk().replace("\{", "\{\"x5c\":[\"?\"],")), "certificate can't be read")
 }
@@ -105,32 +106,32 @@ fn test_a_key_kept_elsewhere() -> ! {
   // A service that signs like AWS KMS: ECDSA in DER.
   let own = crypto.p256_generate()
   let public = crypto.p256_public_key(own)
-  let k = jwt.signed_by("ES256", public, fn(data) => crypto.p256_sign_der(own, data)).named("kms")
+  let k = jwt.signed_by(jwt.ES256, public, fn(data) => crypto.p256_sign_der(own, data)).named("kms")
   let token = jwt.sign({"sub": "ana"}, k)
   assert_eq(jwt.guard(jwt.es256(public)?).verify(token).subject, "ana")
   assert_eq(jwt.unverified(token).key_id, "kms")
 
   // RSA gives the form tokens carry; P-256 may too.
   let rsa = crypto.rsa_generate(2048)
-  let r = jwt.signed_by("RS256", crypto.rsa_public_pem(rsa), fn(data) => crypto.rsa_sign(rsa, data))
+  let r = jwt.signed_by(jwt.RS256, crypto.rsa_public_pem(rsa), fn(data) => crypto.rsa_sign(rsa, data))
   assert(r.verify(hello(), r.sign(hello())?))
-  let raw = jwt.signed_by("ES256", public, fn(data) => crypto.p256_sign(own, data))
+  let raw = jwt.signed_by(jwt.ES256, public, fn(data) => crypto.p256_sign(own, data))
   assert(raw.verify(hello(), raw.sign(hello())?))
 
   let wide = crypto.p521_generate()
-  let k521 = jwt.signed_by("ES512", crypto.p521_public_key(wide), fn(data) => crypto.p521_sign_der(wide, data))
+  let k521 = jwt.signed_by(jwt.ES512, crypto.p521_public_key(wide), fn(data) => crypto.p521_sign_der(wide, data))
   assert(k521.verify(hello(), k521.sign(hello())?))
   let middle = crypto.p384_generate()
-  let k384 = jwt.signed_by("ES384", crypto.p384_public_key(middle), fn(data) => crypto.p384_sign_der(middle, data))
+  let k384 = jwt.signed_by(jwt.ES384, crypto.p384_public_key(middle), fn(data) => crypto.p384_sign_der(middle, data))
   assert(k384.verify(hello(), k384.sign(hello())?))
 
   // Another key, by mistake, and a service that's down.
-  let wrong = jwt.signed_by("ES256", crypto.p256_public_key(crypto.p256_generate()), fn(data) => crypto.p256_sign(own, data))
+  let wrong = jwt.signed_by(jwt.ES256, crypto.p256_public_key(crypto.p256_generate()), fn(data) => crypto.p256_sign(own, data))
   match wrong.sign(hello()) {
     ok(_) -> assert(false)
     err(e) -> assert(e.message.contains("doesn't fit the public key"))
   }
-  let down = jwt.signed_by("ES256", public, fn(_data) -> Bytes! {
+  let down = jwt.signed_by(jwt.ES256, public, fn(_data) -> Bytes! {
     return Unavailable("no answer from the service")
   })
   match down.sign(hello()) {
@@ -149,25 +150,30 @@ fn test_secrets_that_are_refused() -> ! {
   says(jwt.hs256("secret"), "the secret has 6 bytes, and HS256 needs 32 or more")
   says(jwt.hs384("a secret of forty-seven letters, which is short"), "has 47 bytes")
   says(jwt.hs512("a secret of thirty-two letters.."), "HS512 needs 64")
-  says(jwt.weak_key("HS256", ""), "the secret is empty")
-  assert_eq(jwt.sign({"a": 1}, jwt.weak_key("HS256", "secret")?).split(".").len(), 3)
-  says(jwt.secret("ES256", crypto.random_bytes(32)), "takes a key in PEM")
+  says(jwt.weak_key(jwt.HS256, ""), "the secret is empty")
+  assert_eq(jwt.sign({"a": 1}, jwt.weak_key(jwt.HS256, "secret")?).split(".").len(), 3)
+  says(jwt.secret(jwt.ES256, crypto.random_bytes(32)), "takes a key in PEM")
 
   // CVE-2015-9235: a public key taken for a secret, in any form.
-  let k = jwt.generate("RS256")
+  let k = jwt.generate(jwt.RS256)
   says(jwt.hs256(k.pem()?), "not a secret")
   says(jwt.hs256("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLE montreal"), "not a secret")
   says(jwt.hs256(k.jwk()?), "needs to be for HS256")
-  says(jwt.secret("HS256", k.public_key.der), "not a secret")
-  says(jwt.weak_key("HS256", k.pem()?), "not a secret")
+  says(jwt.secret(jwt.HS256, k.public_key.der), "not a secret")
+  says(jwt.weak_key(jwt.HS256, k.pem()?), "not a secret")
+}
+
+fn test_the_hash_of_an_algorithm() {
+  assert_eq([jwt.RS256.hash(), jwt.ES384.hash(), jwt.HS512.hash(), jwt.EdDSA.hash()], [crypto.Sha256, crypto.Sha384, crypto.Sha512, crypto.Sha512])
 }
 
 fn test_there_is_no_none() {
-  says(jwt.key("none", ""), "a token without a signature proves nothing")
-  says(jwt.key("NONE", ""), "a token without a signature proves nothing")
-  says(jwt.key("HS1", "x"), "there's no algorithm \"HS1\" here. There are HS256")
-  says(jwt.generate("RSA"), "there's no algorithm")
-  says(jwt.secret("none", hello()), "there's no algorithm")
+  for text in ["none", "NONE", "", "HS1", "RSA", "hs256"] {
+    match jwt.Algorithm.from(text) {
+      ok(_) -> assert_eq(text, "refused")
+      err(_) -> {}
+    }
+  }
 }
 
 fn test_the_wrong_kind_of_key() -> ! {
@@ -196,23 +202,23 @@ private fn rsa_of(bits: Int) -> String! {
 
 fn test_rsa_keys_of_other_sizes() -> ! {
   says(jwt.rs256(rsa_of(1024)?), "has 1024 bits: it needs 2048 to 8192")
-  assert_eq(why(jwt.weak_key("RS256", rsa_of(1024)?)), "taken")
-  says(jwt.weak_key("RS256", rsa_of(512)?), "has 512 bits: it needs 1024")
+  assert_eq(why(jwt.weak_key(jwt.RS256, rsa_of(1024)?)), "taken")
+  says(jwt.weak_key(jwt.RS256, rsa_of(512)?), "has 512 bits: it needs 1024")
   says(jwt.rs256(rsa_of(16384)?), "has 16384 bits")
 }
 
 fn test_a_key_made_by_hand_lets_nobody_in() {
   // An empty secret, and an EdDSA key without a key.
-  let empty = jwt.Key("HS256")
+  let empty = jwt.Key(jwt.HS256)
   assert(not empty.verify(hello(), crypto.hmac_sha256("".to_bytes(), hello())))
   assert(not empty.can_sign())
-  assert(not jwt.Key("EdDSA").verify(hello(), crypto.random_bytes(64)))
-  assert(not jwt.Key("ES256").verify(hello(), crypto.random_bytes(64)))
-  assert(not jwt.Key("RS256").verify(hello(), crypto.random_bytes(256)))
+  assert(not jwt.Key(jwt.EdDSA).verify(hello(), crypto.random_bytes(64)))
+  assert(not jwt.Key(jwt.ES256).verify(hello(), crypto.random_bytes(64)))
+  assert(not jwt.Key(jwt.RS256).verify(hello(), crypto.random_bytes(256)))
 }
 
 fn test_a_secret_has_no_public_half() -> ! {
-  let k = jwt.generate("HS256")
+  let k = jwt.generate(jwt.HS256)
   match k.jwk() {
     ok(_) -> assert(false)
     err(e) -> assert(e.message.contains("shared secret"))
@@ -221,7 +227,7 @@ fn test_a_secret_has_no_public_half() -> ! {
     ok(_) -> assert(false)
     err(e) -> assert(e.message.contains("no private key"))
   }
-  match jwt.generate("ES256").public().private_jwk() {
+  match jwt.generate(jwt.ES256).public().private_jwk() {
     ok(_) -> assert(false)
     err(e) -> assert(e.message.contains("no private key"))
   }
@@ -238,17 +244,18 @@ type Shown {
 // ================================================================ JSON Web Keys
 
 fn test_json_web_keys_that_are_refused() -> ! {
-  let ec = jwt.generate("ES256")
-  let ed = jwt.generate("EdDSA")
-  let rsa = jwt.generate("RS256")
+  let ec = jwt.generate(jwt.ES256)
+  let ed = jwt.generate(jwt.EdDSA)
+  let rsa = jwt.generate(jwt.RS256)
   let ed_private = ed.private_jwk()
 
   says(jwt.jwk("[]"), "isn't a JSON Web Key")
   says(jwt.jwk("\{\"kty\":\"EC\",\"crv\":\"secp256k1\"\}"), "keys of the kind \"EC secp256k1\" can't be used")
   says(jwt.jwk("\{\"kty\":\"oct\",\"k\":\"AAAA\"\}"), "doesn't say its algorithm")
   says(jwt.jwk(rsa.jwk().replace("\"alg\":\"RS256\",", "")), "doesn't say its algorithm")
-  assert_eq(jwt.key("PS512", rsa.jwk().replace("\"alg\":\"RS256\",", "")).algorithm, "PS512")
-  says(jwt.key("PS256", rsa.jwk()?), "says it's for \"RS256\", and needs to be for PS256")
+  assert_eq(jwt.key(jwt.PS512, rsa.jwk().replace("\"alg\":\"RS256\",", "")).algorithm, jwt.PS512)
+  says(jwt.key(jwt.PS256, ec.jwk().replace("\"alg\":\"ES256\",", "")), "keys of the kind \"EC P-256\" are for ES256, not for PS256")
+  says(jwt.key(jwt.PS256, rsa.jwk()?), "says it's for \"RS256\", and needs to be for PS256")
   says(jwt.jwk(ec.jwk().replace("ES256", "ES384")), "needs to be for ES256")
 
   says(jwt.jwk(rsa.jwk().replace("AQAB", "")), "\"e\" is missing")
@@ -265,12 +272,12 @@ fn test_json_web_keys_that_are_refused() -> ! {
   says(jwt.jwk("\{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AB\",\"y\":\"AA\"\}"), "isn't base64url")
 
   // "Ed25519" is the newer name of EdDSA's algorithm (RFC 9864).
-  assert_eq(jwt.jwk(ed.jwk().replace("EdDSA", "Ed25519")).algorithm, "EdDSA")
-  assert(jwt.unverified(jwt.sign({"a": 1}, ed)?).algorithm == "EdDSA")
+  assert_eq(jwt.jwk(ed.jwk().replace("EdDSA", "Ed25519")).algorithm, jwt.EdDSA)
+  assert_eq(jwt.unverified(jwt.sign({"a": 1}, ed)?).algorithm, jwt.EdDSA)
 }
 
 fn test_rsa_private_keys_need_their_parts() -> ! {
-  let whole = jwt.generate("RS256").private_jwk()
+  let whole = jwt.generate(jwt.RS256).private_jwk()
   let at = whole.find(",\"p\":") ?? 0
   says(jwt.jwk(whole.slice(0, at) + "}"), "has no \"p\"")
   says(jwt.jwk(whole.slice(0, whole.len() - 1) + ",\"oth\":[\{\"r\":\"AA\"\}]\}"), "more than two primes")
@@ -287,17 +294,17 @@ private fn names(keys: List[jwt.Key]) -> String {
 }
 
 fn test_a_set_of_keys() -> ! {
-  let new = jwt.generate("ES256").named("2027")
-  let old = jwt.generate("ES256").named("2026")
-  let nameless = jwt.generate("ES256").named("")
+  let new = jwt.generate(jwt.ES256).named("2027")
+  let old = jwt.generate(jwt.ES256).named("2026")
+  let nameless = jwt.generate(jwt.ES256).named("")
   let set = jwt.keys([new, old, nameless])
   assert_eq(set.first().id, "2027")
 
   // By name; an unknown name goes to the keys without one; no name, to all.
-  assert_eq(names(set.matching("ES256", "2026")), "2026")
-  assert_eq(names(set.matching("ES256", "2020")), "")
-  assert_eq(names(set.matching("ES256", "")), "2027 2026 ")
-  assert_eq(set.matching("RS256", "2026").len(), 0)
+  assert_eq(names(set.matching(jwt.ES256, "2026")), "2026")
+  assert_eq(names(set.matching(jwt.ES256, "2020")), "")
+  assert_eq(names(set.matching(jwt.ES256, "")), "2027 2026 ")
+  assert_eq(set.matching(jwt.RS256, "2026").len(), 0)
   for k in [new, old, nameless] {
     let who = jwt.guard(set).verify(jwt.sign({"sub": "ana"}, k)?)
     assert_eq(who.key_id, k.id)
@@ -317,8 +324,8 @@ private fn why_set(s: jwt.KeySet!) -> String {
 }
 
 fn test_sets_that_are_refused() -> ! {
-  let secret = jwt.generate("HS256")
-  let public = jwt.generate("ES256")
+  let secret = jwt.generate(jwt.HS256)
+  let public = jwt.generate(jwt.ES256)
   assert(why_set(jwt.keys([])).contains("there's no key"))
   assert(why_set(jwt.keys([secret, public])).contains("can't be in one set"))
   assert(why_set(jwt.keys([public, public])).contains("two keys are called"))
@@ -329,11 +336,11 @@ fn test_sets_that_are_refused() -> ! {
   assert(why_set(jwt.jwks("\{\"keys\":[1{",1".repeat(1000)}]\}")).contains("more than 1000"))
 
   // Only what the rules take.
-  let two = "\{\"keys\":[{public.jwk()?},{jwt.generate("RS256").jwk().replace("\"alg\":\"RS256\",", "")}]\}"
-  let taken = jwt.jwks_with(two, jwt.SetRules(algorithms: ["PS256"], rsa: "PS256"))
-  assert_eq(taken.first().algorithm, "PS256")
+  let two = "\{\"keys\":[{public.jwk()?},{jwt.generate(jwt.RS256).jwk().replace("\"alg\":\"RS256\",", "")}]\}"
+  let taken = jwt.jwks_with(two, jwt.SetRules(algorithms: [jwt.PS256], rsa: jwt.PS256))
+  assert_eq(taken.first().algorithm, jwt.PS256)
   assert_eq(taken.skipped, ["jwt: the key is for ES256, which isn't one of PS256"])
-  assert(why_set(jwt.jwks_with(two, jwt.SetRules(algorithms: ["EdDSA"]))).contains("which isn't one of EdDSA"))
+  assert(why_set(jwt.jwks_with(two, jwt.SetRules(algorithms: [jwt.EdDSA]))).contains("which isn't one of EdDSA"))
   let shared = "\{\"keys\":[{secret.private_jwk()?}]\}"
   assert(why_set(jwt.jwks_with(shared, jwt.SetRules(algorithms: jwt.PUBLIC_ALGORITHMS))).contains("the key is for HS256"))
   assert(why_set(jwt.jwks_with(two, jwt.SetRules(max_keys: 1))).contains("2 keys, more than 1"))

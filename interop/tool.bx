@@ -38,9 +38,9 @@ fn keys_of(pairs: List[Pair]) -> Map[String, jwt.Key]! {
   var out: Map[String, jwt.Key] = {}
   for p in pairs {
     if p.public == "" and p.alg.starts_with("HS") {
-      out[p.alg] = jwt.secret(p.alg, unpack(p.private))
+      out[p.alg] = jwt.secret(jwt.Algorithm.from(p.alg)?, unpack(p.private))
     } else if p.public != "" and p.alg != "RSA-OAEP" {
-      out[p.alg] = jwt.key(p.alg, p.private)
+      out[p.alg] = jwt.key(jwt.Algorithm.from(p.alg)?, p.private)
     }
   }
   out
@@ -62,8 +62,9 @@ fn main() -> ! {
       "A256GCMKW" -> locks["A256GCMKW"] = jwt.a256gcmkw(unpack(p.private))
       "RSA-OAEP" -> locks["RSA-OAEP"] = jwt.rsa_oaep(p.public)
       _ -> {
-        let from_jwk = jwt.key(p.alg, p.jwk)
-        public[p.alg] = if p.public == "" { [from_jwk] } else { [jwt.key(p.alg, p.public)?, from_jwk.public()] }
+        let algorithm = jwt.Algorithm.from(p.alg)
+        let from_jwk = jwt.key(algorithm, p.jwk)
+        public[p.alg] = if p.public == "" { [from_jwk] } else { [jwt.key(algorithm, p.public)?, from_jwk.public()] }
       }
     }
   }
@@ -128,7 +129,7 @@ fn main() -> ! {
         }
         let mine = jwt.payload(unpack(l.data))
         out.push(json.encode(Line("jws", l.alg, l.data, mine.sign(own)?)))
-        out.push(json.encode(Line("jws-json", l.alg, l.data, mine.sign_json([own, jwt.generate("ES256")?])?)))
+        out.push(json.encode(Line("jws-json", l.alg, l.data, mine.sign_json([own, jwt.generate(jwt.ES256)?])?)))
       }
     }
   }

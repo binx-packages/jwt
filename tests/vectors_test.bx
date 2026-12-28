@@ -42,10 +42,10 @@ type Any implements jwt.Keys {
   list: List[jwt.Key]
 
   // Any key of the algorithm, whatever its name.
-  fn matching(self, alg: String, _kid: String) -> List[jwt.Key] {
+  fn matching(self, algorithm: jwt.Algorithm, _kid: String) -> List[jwt.Key] {
     var out: List[jwt.Key] = []
     for k in self.list {
-      if k.algorithm == alg {
+      if k.algorithm == algorithm {
         out.push(k)
       }
     }
@@ -102,7 +102,7 @@ fn test_rfc_7515_signatures() -> ! {
   // A.6: two signatures, and each says which it is.
   let both = jwt.open(whole(v)[0], keys)
   assert_eq(both.fitting, [0, 1])
-  let one = jwt.open(whole(v)[0], jwt.key("ES256", at(v, "/keys/2").encode())?)
+  let one = jwt.open(whole(v)[0], jwt.key(jwt.ES256, at(v, "/keys/2").encode())?)
   assert_eq(one.fitting, [1])
   assert_eq(one.key_id, "e9bc097a-ce51-4036-9562-d2ade882db0d")
 }
@@ -116,7 +116,7 @@ fn test_rfc_7515_same_bytes() -> ! {
   let v = at(data("rfc")?, "/7515")
   for i in 0..2 {
     let parts = compact(v)[i].split(".")
-    let key = jwt.key(["HS256", "RS256"][i], at(v, "/keys/{i}").encode())
+    let key = jwt.key([jwt.HS256, jwt.RS256][i], at(v, "/keys/{i}").encode())
     let made = key.sign("{parts[0]}.{parts[1]}".to_bytes())
     assert_eq(base64.url_encode(made), parts[2])
   }
@@ -132,11 +132,11 @@ fn test_rfc_7517_sets() -> ! {
 
   // A.2, with its private key; A.3's HMAC key.
   assert(jwt.jwk(at(v, "/keys/4").encode()).can_sign())
-  let hmac = jwt.key("HS256", at(v, "/keys/6").encode())
+  let hmac = jwt.key(jwt.HS256, at(v, "/keys/6").encode())
   assert_eq(hmac.id, "HMAC key used in JWS spec Appendix A.1 example")
 
   // Appendix B's certificate is for its own key.
-  let with_chain = jwt.key("RS256", at(v, "/keys/7").encode())
+  let with_chain = jwt.key(jwt.RS256, at(v, "/keys/7").encode())
   assert_eq(with_chain.id, "1b94c")
 }
 
@@ -146,7 +146,7 @@ fn test_rfc_7520_signatures() -> ! {
 
   // 4.1 to 4.4 and 6; the one with b64url'd header only has no payload.
   assert_eq(opened(compact(v), keys), "5 signature")
-  assert_eq(jwt.open_detached(compact(v)[4], jwt.open(compact(v)[3], keys).payload, keys).algorithm, "HS256")
+  assert_eq(jwt.open_detached(compact(v)[4], jwt.open(compact(v)[3], keys).payload, keys).algorithm, jwt.HS256)
 
   // 4.7 protects nothing, "alg" included: refused, twice.
   assert_eq(opened(whole(v), keys), "11 algorithm algorithm")
@@ -159,7 +159,7 @@ fn test_rfc_7638_thumbprint() -> ! {
 
 fn test_rfc_7797_unencoded() -> ! {
   let v = at(data("rfc")?, "/7797")
-  let key = jwt.key("HS256", at(v, "/keys/0").encode())
+  let key = jwt.key(jwt.HS256, at(v, "/keys/0").encode())
   let costs = "$.02".to_bytes()
   assert_eq(opened(whole(v), key), "2")
   assert_eq(jwt.open(whole(v)[1], key).payload, costs)

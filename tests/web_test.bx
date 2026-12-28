@@ -65,7 +65,7 @@ fn test_the_log_is_told_everything() -> ! {
 }
 
 type Closed implements jwt.Keys {
-  fn matching(self, _alg: String, _kid: String) -> List[jwt.Key]! {
+  fn matching(self, _algorithm: jwt.Algorithm, _kid: String) -> List[jwt.Key]! {
     Unavailable("the database at 10.0.0.7 is down")
   }
 }

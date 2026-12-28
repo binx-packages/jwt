@@ -42,13 +42,13 @@ private fn spoiled(text: String, d: Dice) -> String {
 }
 
 fn test_spoiled_texts() -> ! {
-  let key = jwt.generate("ES256")
+  let key = jwt.generate(jwt.ES256)
   let lock = jwt.a256gcmkw(crypto.random_bytes(32))
   let auth = jwt.guard(key)
   let token = jwt.sign({"sub": "ana"}, key)
   let message = jwt.payload("Bonjour".to_bytes()).sign_json([key])
   let closed = jwt.payload("Bonjour".to_bytes()).encrypt_json([lock, jwt.a256gcmkw(crypto.random_bytes(32))?])
-  let set = jwt.keys([key, jwt.generate("EdDSA")?]).jwks()
+  let set = jwt.keys([key, jwt.generate(jwt.EdDSA)?]).jwks()
 
   var wrong = 0
   for i in 0..1500 {
@@ -77,7 +77,7 @@ fn test_random_bytes_as_keys() -> ! {
   for i in 0..300 {
     let bytes = crypto.random_bytes(i)
     let pem = "-----BEGIN {["PRIVATE KEY", "PUBLIC KEY", "CERTIFICATE"][i % 3]}-----\n{base64.encode(bytes)}\n-----END {["PRIVATE KEY", "PUBLIC KEY", "CERTIFICATE"][i % 3]}-----\n"
-    for a in ["RS256", "ES256", "EdDSA"] {
+    for a in [jwt.RS256, jwt.ES256, jwt.EdDSA] {
       match jwt.key(a, pem) {
         ok(_) -> assert(false)
         err(_) -> {}
@@ -94,7 +94,7 @@ fn test_random_bytes_as_keys() -> ! {
 }
 
 fn test_deep_and_long_json() -> ! {
-  let key = jwt.secret("HS256", crypto.random_bytes(32))
+  let key = jwt.secret(jwt.HS256, crypto.random_bytes(32))
   let start = time.now()
   let auth = jwt.guard(key).without_expiry().max_size(3_000_000)
 
@@ -136,7 +136,7 @@ fn test_deep_and_long_json() -> ! {
 
 fn test_many_signatures_cost_little() -> ! {
   // Each signature is a slow check: more than 16 are refused before any.
-  let key = jwt.generate("RS256")
+  let key = jwt.generate(jwt.RS256)
   let one = jsonvalue.parse(jwt.payload("x".to_bytes()).sign_json([key])?).without("payload").encode()
   let text = "\{\"payload\":\"eA\",\"signatures\":[{one}{",{one}".repeat(1000)}]\}"
   let start = time.now()

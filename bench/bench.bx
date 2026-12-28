@@ -30,7 +30,7 @@ fn timed(name: String, work: fn(Int) -> Int!) -> ! {
 
 fn main() -> ! {
   let session = Session(42, "Ana Tremblay", "Montreal", ["clerk", "admin"])
-  for alg in ["HS256", "RS256", "ES256", "EdDSA"] {
+  for alg in [jwt.HS256, jwt.RS256, jwt.ES256, jwt.EdDSA] {
     let key = jwt.generate(alg).named("2027")
     let auth = jwt.guard(if key.is_secret() { key } else { key.public()? }).issuer("https://shop.example").audience("shop")
     let sign = fn() -> String! {

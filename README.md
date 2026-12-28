@@ -95,7 +95,7 @@ let token = jwt.claims(Session(user: 42))
 | `not_before(time)` | `nbf` | It isn't good before this |
 | `id(text)`, `random_id()` | `jti` | The token's own name, to refuse that one later |
 | `claim(name, value)` | | Any other claim |
-| `typ(name)` | | The kind of token, in the header: `"at+jwt"` for an access token. `"JWT"` unless you say otherwise |
+| `typ(kind)` | | The [kind of token](#kinds-of-tokens), in the header: `jwt.AccessToken`, say. `jwt.Jwt` unless you say otherwise |
 | `header(name, value)` | | One more field in the header |
 | `at(time)` | `iat` | The time it's made, instead of now: for tests |
 
@@ -105,6 +105,20 @@ It ends with `sign(key)`, [`encrypt(lock)`, `sign_and_encrypt(key, lock)`](#encr
 - A claim that your type has itself, like `sub: String`, is kept. A call of the same name wins over it.
 - A field that is `none` isn't written.
 - `jwt.claims_json(text)` starts from JSON text.
+
+### Kinds of tokens
+
+A token says what it's for, so that one kind isn't taken for another:
+
+| Kind | `typ` | |
+|---|---|---|
+| `jwt.Jwt` | `JWT` | What tokens say when nobody says otherwise |
+| `jwt.AccessToken` | `at+jwt` | OAuth's access tokens |
+| `jwt.LogoutToken` | `logout+jwt` | OpenID Connect's notice that somebody signed out |
+| `jwt.DpopProof` | `dpop+jwt` | The proof that who sends a token owns its key |
+| `jwt.SecurityEvent` | `secevent+jwt` | News about an account |
+| `jwt.OtherType("order+jwt")` | yours | Any other |
+| `jwt.NoType` | | It doesn't say |
 
 ## Checking a token
 
@@ -123,7 +137,7 @@ let session: Session = auth.read(token)
 | `all_audiences()` | `aud` has every name you gave |
 | `ignore_audience()` | Whoever it's for |
 | `subject(name)` | `sub` is this |
-| `typ(name)` | This kind of token only. Otherwise no kind, `JWT` and `at+jwt` are accepted |
+| `typ(kind)` | This [kind of token](#kinds-of-tokens) only; called again, one of them is enough. Otherwise `jwt.Jwt`, `jwt.AccessToken` and `jwt.NoType` are accepted |
 | `claim(name, value)` | The claim has exactly this value |
 | `scope(name)` | `scope` (or `scp`) has this word. Otherwise it's a 403, not a 401 |
 | `check(fn(token) -> !)` | Your own rule, the last one |
@@ -148,13 +162,15 @@ let auth = jwt.guard(key).check(fn(t) -> ! {
 })
 ```
 
-`auth.verify(token)` checks the same things and gives the token itself: `issuer`, `subject`, `audience`, `id`, `expires_at`, `not_before`, `issued_at`, `algorithm`, `key_id`, `kind` and `payload` (the claims as JSON).
+`auth.verify(token)` checks the same things and gives the token itself: `issuer`, `subject`, `audience`, `id`, `expires_at`, `not_before`, `issued_at`, `algorithm`, `encryption`, `key_id`, `alg`, `kind` and `payload` (the claims as JSON).
 
 ```binx
 let t = auth.verify(token)
 print("{t.subject} {t.text("city")} {t.scopes().join(", ")} {t.has_scope("orders")}")
 let session: Session = t.read()
 ```
+
+`t.token_type()` is one of the [kinds of tokens](#kinds-of-tokens). `t.algorithm` says how it was signed (`jwt.ES256`...) and `t.encryption` how it was encrypted (`jwt.A256GCMKW`...): each is `none` when it wasn't. The header's own words are in `t.alg` and `t.kind`.
 
 `t.claim("roles")` gives any claim as a [jsonvalue](https://github.com/binx-packages/jsonvalue) value.
 
@@ -204,36 +220,42 @@ The [jwks](https://github.com/binx-packages/jwks) package has a filter that also
 
 ## When a token is refused
 
-A refused token is `Unauthorized`. The message says what was wrong, and the field `reason` says it in one word:
+A refused token is `Unauthorized`. The message says what was wrong, and `jwt.reason(e)` says it for a program:
 
 ```binx
 let t = auth.verify(token) catch e {
-  print("{e.fields["reason"] ?? ""}: {e.message}")
+  match jwt.reason(e) {
+    Expired -> print("sign in again: {e.message}")
+    _ -> print("{jwt.reason(e)}: {e.message}")
+  }
   return
 }
 ```
 
-It printed `expired: jwt: the token expired 3600 seconds ago`.
+It printed `sign in again: jwt: the token expired 3600 seconds ago`.
 
-| Reason | What failed |
-|---|---|
-| `malformed` | It isn't a token: its parts, base64url, JSON, or a standard claim of the wrong kind |
-| `too_large` | Longer than `max_size` |
-| `algorithm` | `none`, or an algorithm that isn't here |
-| `key` | No key of yours has that algorithm and name |
-| `signature` | Another key signed it, or it was changed |
-| `decrypt` | No lock of yours opens it |
-| `critical` | It asks for something that isn't understood (`crit`) |
-| `type` | Another kind of token |
-| `expired`, `no_expiry` | `exp` |
-| `not_yet` | `nbf` |
-| `future`, `too_old` | `iat` |
-| `issuer`, `audience`, `subject`, `claim` | That claim isn't what you asked for |
-| `claims` | The claims don't fit your type |
-| `scope` | The scope isn't there. This one is `Forbidden` |
-| `missing` | The request has no token |
+| Reason | Text | What failed |
+|---|---|---|
+| `jwt.Malformed` | `malformed` | It isn't a token: its parts, base64url, JSON, or a standard claim of the wrong kind |
+| `TooLarge` | `too_large` | Longer than `max_size` |
+| `UnusableAlgorithm` | `algorithm` | `none`, or an algorithm that isn't here |
+| `WrongKey` | `key` | No key of yours has that algorithm and name |
+| `BadSignature` | `signature` | Another key signed it, or it was changed |
+| `CantDecrypt` | `decrypt` | No lock of yours opens it |
+| `UnknownCritical` | `critical` | It asks for something that isn't understood (`crit`) |
+| `WrongType` | `type` | Another kind of token |
+| `Expired`, `NoExpiry` | `expired`, `no_expiry` | `exp` |
+| `NotYetValid` | `not_yet` | `nbf` |
+| `FromTheFuture`, `TooOld` | `future`, `too_old` | `iat` |
+| `WrongIssuer`, `WrongAudience`, `WrongSubject`, `WrongClaim` | `issuer`, `audience`, `subject`, `claim` | That claim isn't what you asked for |
+| `UnfitClaims` | `claims` | The claims don't fit your type |
+| `MissingScope` | `scope` | The scope isn't there. This one is `Forbidden` |
+| `NoToken` | `missing` | The request has no token |
+| `OtherReason` | | Not this package's: a rule of your own, say |
 
-A key or a setting that can't be used is `Invalid`, with `key` or `settings`. Keys that can't be fetched are `Unavailable`, with `keys`.
+The text is the failure's field `reason`, for logs.
+
+A key or a setting that can't be used is `Invalid`, with `WrongKey` or `BadSetting`. Keys that can't be fetched are `Unavailable`, with `NoKeys`.
 
 These messages say too much for a visitor. `user`, `visitor` and `required` give the plain ones above, and send these to `log`.
 
@@ -250,19 +272,21 @@ These messages say too much for a visitor. `user`, `visitor` and `required` give
 `pem` is a private key (it signs and checks), a public key, or a certificate (they only check).
 
 ```binx
-let key = jwt.generate("ES256")
+let key = jwt.generate(jwt.ES256)
 print(key.private_pem())    // keep this one secret
 print(key.pem())            // give this one to who checks your tokens
 ```
 
 | Function | What it does |
 |---|---|
-| `key(algorithm, text)` | A key from its algorithm's name, when it comes from a setting. `text` is a secret, PEM or a JWK |
+| `key(algorithm, text)` | A key for `jwt.HS256`, `jwt.ES256`..., when the program chooses. `text` is a secret, PEM or a JWK |
 | `secret(algorithm, bytes)` | An HMAC secret that isn't text |
 | `generate(algorithm)` | A new key, named by its thumbprint |
 | `jwk(text)` | A JSON Web Key |
 | `weak_key(algorithm, text)` | `key`, but a short secret or an RSA key of 1024 bits is taken. Only for old systems that can't change |
 | `signed_by(algorithm, public_pem, sign)` | A key that signs somewhere else: AWS KMS, Google Cloud KMS, a hardware module |
+
+The algorithms, for `algorithm`: `jwt.HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512` and `EdDSA`. `jwt.ALGORITHMS` lists them, and `jwt.PUBLIC_ALGORITHMS` those with a public key. One that comes from a setting is read with `jwt.Algorithm.from("ES256") -> Algorithm!`, which refuses any other text, `none` included. `algorithm.hash()` is its `crypto.Hash`, and `algorithm.is_secret()` says whether its key is a shared secret.
 
 On a key: `named(id)` (the `kid` of its tokens), `public()`, `pem()`, `private_pem()`, `jwk()`, `private_jwk()`, `thumbprint()` ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638)), `can_sign()`, `is_secret()`, `sign(bytes)`, `verify(bytes, signature)`.
 
@@ -288,7 +312,7 @@ fn public_keys(_req: http.Request) -> http.Response! {
 
 `jwt.jwks(text)` reads such a set. Keys that can't be used are left out, and `set.skipped` says why. A set can't have two keys of one name, or secrets next to public keys.
 
-For a set of somebody else, `jwt.jwks_with(text, jwt.SetRules(...))` has three settings: `max_keys` (1000), `algorithms` (the ones to take, all unless you say otherwise) and `rsa` (the algorithm of an RSA key that doesn't say its own, `""` to leave it out).
+For a set of somebody else, `jwt.jwks_with(text, jwt.SetRules(...))` has three settings: `max_keys` (1000), `algorithms` (the ones to take, like `[jwt.RS256, jwt.ES256]`; all unless you say otherwise) and `rsa` (the algorithm of an RSA key that doesn't say its own, `jwt.RS256`, say; such keys are left out unless you say).
 
 ## Keys from somewhere else
 
@@ -302,17 +326,17 @@ For any other place, a database or Vault, write a type that implements `jwt.Keys
 
 ```binx
 type FromDatabase implements jwt.Keys {
-  fn matching(self, alg: String, kid: String) -> List[jwt.Key]! {
-    [jwt.key(alg, find_key(kid)?)?]
+  fn matching(self, algorithm: jwt.Algorithm, kid: String) -> List[jwt.Key]! {
+    [jwt.key(algorithm, find_key(kid)?)?]
   }
 }
 ```
 
-A key it gives for another algorithm than the token's is never used. In this example the token's header chooses `alg`, and `jwt.key` refuses a key that isn't for it. Keep `HS256` secrets and public keys in different places.
+A key it gives for another algorithm than the token's is never used. In this example the token's header chooses the algorithm, and `jwt.key` refuses a key that isn't for it. Keep `HS256` secrets and public keys in different places.
 
 | Function | What it does |
 |---|---|
-| `matching(alg, kid)` | The keys that may have signed a token with this header. `kid` is `""` when the token has none. An empty list when there's no such key, `Unavailable` when it can't be known now |
+| `matching(algorithm, kid)` | The keys that may have signed a token with this header. `kid` is `""` when the token has none. An empty list when there's no such key, `Unavailable` when it can't be known now |
 | `ready()` | Gets the keys now, for `auth.ready()` when the program starts. You can leave it out |
 
 To sign with a key that never leaves AWS KMS or Vault, see `signed_by` in [Keys](#keys).
@@ -334,11 +358,11 @@ let token = jwt.claims(session).encrypt(lock)
 let session_again: Session = jwt.sealed(lock).read(token)
 ```
 
-| Lock | `alg` | What it is |
+| Lock | `algorithm` | What it is |
 |---|---|---|
-| `a256gcmkw(bytes)` | `A256GCMKW` | A new key for each token, encrypted with your secret. The one to choose |
-| `a256gcm(bytes)` | `dir` | Your secret encrypts each token itself. Change it before 4 billion tokens |
-| `rsa_oaep(pem)` | `RSA-OAEP` | For someone's public key. It only encrypts: see [Limits](#limits) |
+| `a256gcmkw(bytes)` | `jwt.A256GCMKW` | A new key for each token, encrypted with your secret. The one to choose |
+| `a256gcm(bytes)` | `jwt.Dir` | Your secret encrypts each token itself. Change it before 4 billion tokens |
+| `rsa_oaep(pem)` | `jwt.RsaOaep` | For someone's public key. It only encrypts: see [Limits](#limits) |
 | `lock_jwk(text)` | | One of these, from a JWK |
 
 The content is always encrypted with AES-256-GCM (`A256GCM`). `lock.named(id)` sets its `kid`. Call `inside` again with the old lock while you change locks.
@@ -362,7 +386,7 @@ print(message.payload.to_string() ?? "")    // {"order": 7}
 | `unencoded()` | The payload is signed as it is ([RFC 7797](https://www.rfc-editor.org/rfc/rfc7797)) |
 | `embed_key()` | The public key in the header, as ACME asks for |
 
-`open` reads both forms. With several signatures one good one is enough, and `message.fitting` says which are. `message` has `payload`, `algorithm`, `key_id`, `kind` and `header`.
+`open` reads both forms. With several signatures one good one is enough, and `message.fitting` says which are. `message` has `payload`, `algorithm` (or `encryption`, after `decrypt`), `key_id`, `kind` (its `typ`, as it was written) and `header`.
 
 `open_with(text, keys, jwt.Rules(...))` has limits: `max_size` (1 MB), `max_signatures` (16), `critical` (names in `crit` that your program looks at itself) and `payload`.
 
@@ -440,7 +464,7 @@ And to know:
 
 ## Tests
 
-`./test.sh` runs 64 tests, and every line of the package runs (100%).
+`./test.sh` runs 66 tests, and every line of the package runs (100%).
 
 - The examples of RFC 7515, 7517, 7520, 7638, 7797 and 8037. The token of RFC 7519 is the first one of RFC 7515. The examples of RFC 7516 and 7518 use encryption that `std/crypto` doesn't have.
 - Project Wycheproof: 401 tests for signatures, with the private key and with the public one when there is one, 26 for keys and 9 for encryption (2 of those use only AES-GCM and are read, the others are refused). Seven answers for signatures differ from the file, and `tests/vectors_test.bx` says why for each. Mostly the file has a mistake, or this package is stricter.

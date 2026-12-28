@@ -48,7 +48,7 @@ fn show(app: http.Routes, token: String) {
 
 fn main() -> ! {
   // A real shop keeps its key: jwt.hs256(env.get("JWT_SECRET") ?? "")
-  let key = jwt.generate("HS256")
+  let key = jwt.generate(jwt.HS256)
   let auth = jwt.guard(key).issuer("https://shop.example").audience("shop").log(note)
   let app = Shop(key, auth).routes()
   if os.args().contains("serve") {

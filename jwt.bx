@@ -45,27 +45,91 @@ import x509
 
 // ================================================================ failures
 
+// Why something was refused. Every failure of this package has one, as the
+// text of its field "reason": `reason(e)` reads it.
+enum Reason {
+  // It isn't a token: its parts, base64url, JSON, or a standard claim of the
+  // wrong kind.
+  Malformed = "malformed"
+  TooLarge = "too_large"
+
+  // "none", or an algorithm that isn't here.
+  UnusableAlgorithm = "algorithm"
+
+  // It asks for something that isn't understood ("crit").
+  UnknownCritical = "critical"
+
+  // No key of yours fits; or, for `Invalid`, a key that can't be used.
+  WrongKey = "key"
+
+  // Another key signed it, or it was changed.
+  BadSignature = "signature"
+
+  // No lock of yours opens it.
+  CantDecrypt = "decrypt"
+
+  // Another kind of token (`typ`).
+  WrongType = "type"
+
+  // Its times: `exp`, `nbf` and `iat`.
+  Expired = "expired"
+  NoExpiry = "no_expiry"
+  NotYetValid = "not_yet"
+  FromTheFuture = "future"
+  TooOld = "too_old"
+
+  // A claim isn't what you asked for.
+  WrongIssuer = "issuer"
+  WrongAudience = "audience"
+  WrongSubject = "subject"
+  WrongClaim = "claim"
+
+  // The claims don't fit your type.
+  UnfitClaims = "claims"
+
+  // The token doesn't allow it: the one that's `Forbidden`.
+  MissingScope = "scope"
+
+  // The request has no token.
+  NoToken = "missing"
+
+  // A setting that can't be used: `Invalid`.
+  BadSetting = "settings"
+
+  // The keys of another server can't be had: `Unavailable`.
+  NoKeys = "keys"
+
+  // Not a failure of this package: one of your own check, say.
+  OtherReason = "other"
+}
+
 /*
-  Every refused token is `Unauthorized` (`Forbidden` for a missing scope),
-  with the check that failed, for programs, in the field "reason":
+  Why a function of this package failed; OtherReason for an error that isn't
+  its own.
 
-    malformed, too_large, algorithm, critical, key, signature, decrypt,
-    type, expired, no_expiry, not_yet, future, too_old, issuer, audience,
-    subject, claim, claims, scope, missing
-
-  A wrong key or setting is `Invalid`, with "key" or "settings". When the
-  keys of another server can't be had, it's `Unavailable`, with "keys".
+    let t = auth.verify(token) catch e {
+      match jwt.reason(e) {
+        Expired -> print("sign in again")
+        _ -> print(e.message)
+      }
+      return
+    }
 */
-private fn refuse(reason: String, what: String) -> ! {
-  return Unauthorized("jwt: {what}", {"reason": reason})
+fn reason(e: Error) -> Reason {
+  Reason.from(e.fields["reason"] ?? "") catch OtherReason
+}
+
+// Every refused token is `Unauthorized` (`Forbidden` for a missing scope).
+private fn refuse(why: Reason, what: String) -> ! {
+  return Unauthorized("jwt: {what}", {"reason": why.text()})
 }
 
 private fn bad_key(what: String) -> ! {
-  return Invalid("jwt: {what}", {"reason": "key"})
+  return Invalid("jwt: {what}", {"reason": WrongKey.text()})
 }
 
 private fn bad_setting(what: String) -> ! {
-  return Invalid("jwt: {what}", {"reason": "settings"})
+  return Invalid("jwt: {what}", {"reason": BadSetting.text()})
 }
 
 // Text from outside for a message: in quotes, on one line, and not long.
@@ -78,25 +142,82 @@ private fn shown(text: String) -> String {
 
 // ================================================================ keys
 
+// How tokens are signed.
+enum Algorithm {
+  // HMAC: one secret for who signs and who checks.
+  HS256 = "HS256"
+  HS384 = "HS384"
+  HS512 = "HS512"
+
+  // RSA, PKCS#1 v1.5.
+  RS256 = "RS256"
+  RS384 = "RS384"
+  RS512 = "RS512"
+
+  // RSA-PSS.
+  PS256 = "PS256"
+  PS384 = "PS384"
+  PS512 = "PS512"
+
+  // ECDSA, on P-256, P-384 and P-521.
+  ES256 = "ES256"
+  ES384 = "ES384"
+  ES512 = "ES512"
+
+  // Ed25519.
+  EdDSA = "EdDSA"
+
+  // Whether its key is a shared secret, not a pair of keys.
+  fn is_secret(self) -> Bool {
+    match self {
+      HS256, HS384, HS512 -> true
+      _ -> false
+    }
+  }
+
+  // The hash it signs with: SHA-256 for the ones in 256, SHA-512 for EdDSA.
+  // OpenID Connect's `at_hash` is made with it.
+  fn hash(self) -> crypto.Hash {
+    match self {
+      HS256, RS256, PS256, ES256 -> crypto.Sha256
+      HS384, RS384, PS384, ES384 -> crypto.Sha384
+      HS512, RS512, PS512, ES512, EdDSA -> crypto.Sha512
+    }
+  }
+}
+
 // Every algorithm a key can have.
-let ALGORITHMS = [
-  "HS256",
-  "HS384",
-  "HS512",
-  "RS256",
-  "RS384",
-  "RS512",
-  "PS256",
-  "PS384",
-  "PS512",
-  "ES256",
-  "ES384",
-  "ES512",
-  "EdDSA"
-]
+let ALGORITHMS = [HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA]
 
 // The ones with a public key: all but HMAC.
-let PUBLIC_ALGORITHMS = ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]
+let PUBLIC_ALGORITHMS = [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA]
+
+// The algorithm a header or a key names. RFC 9864 calls Ed25519's by its own
+// name, older programs EdDSA. none for one that isn't here.
+private fn algorithm_named(text: String) -> Algorithm? {
+  if text == "Ed25519" {
+    return EdDSA
+  }
+  match Algorithm.from(text) {
+    ok(a) -> a
+    err(_) -> none
+  }
+}
+
+private fn accepted(alg: String, what: String) -> Algorithm! {
+  match algorithm_named(alg) {
+    some(a) -> a
+    none -> Unauthorized("jwt: the {what} says it's signed with {shown(alg)}, which isn't accepted", {"reason": UnusableAlgorithm.text()})
+  }
+}
+
+private fn listed(algorithms: List[Algorithm]) -> String {
+  var out: List[String] = []
+  for a in algorithms {
+    out.push(a.text())
+  }
+  out.join(", ")
+}
 
 // The smallest RSA key taken, in bits, and the largest.
 let MIN_RSA = 2048
@@ -111,10 +232,11 @@ let MIN_WEAK_RSA = 1024
   Yours can read a database, or ask Vault.
 */
 interface Keys {
-  // The keys that may have signed a token whose header says this `alg` and
-  // this `kid` ("" when it has none). Each must be for exactly `alg`. An
-  // empty list when there's none; a failure when it can't be known now.
-  fn matching(self, alg: String, kid: String) -> List[Key]!
+  // The keys that may have signed a token whose header says this algorithm
+  // and this `kid` ("" when it has none). Each must be for exactly that
+  // algorithm. An empty list when there's none; a failure when it can't be
+  // known now.
+  fn matching(self, algorithm: Algorithm, kid: String) -> List[Key]!
 
   // Gets the keys now, to know at start whether it works.
   fn ready(self) -> ! {
@@ -127,7 +249,7 @@ interface Keys {
   private key signs and checks; one made from a public key only checks.
 */
 type Key implements Keys {
-  algorithm: String
+  algorithm: Algorithm
 
   // The key's name, which a token carries as `kid`. "" for none.
   id: String = ""
@@ -154,7 +276,7 @@ type Key implements Keys {
 
   // Whether it's a shared secret, not a pair of keys.
   fn is_secret(self) -> Bool {
-    self.algorithm.starts_with("HS")
+    self.algorithm.is_secret()
   }
 
   fn can_sign(self) -> Bool {
@@ -193,18 +315,13 @@ type Key implements Keys {
     }
 
     match self.algorithm {
-      "HS256" -> crypto.hmac_sha256(self.secret, data)
-      "HS384" -> crypto.hmac_sha384(self.secret, data)
-      "HS512" -> crypto.hmac_sha512(self.secret, data)
-      "ES256" -> crypto.p256_sign(self.private_text, data)
-      "ES384" -> crypto.p384_sign(self.private_text, data)
-      "ES512" -> crypto.p521_sign(self.private_text, data)
-      "EdDSA" -> crypto.ed25519_sign(self.secret, data)
-      _ -> if self.algorithm.starts_with("PS") {
-        crypto.rsa_pss_sign(self.private_text, data, hash_of(self.algorithm))
-      } else {
-        crypto.rsa_sign_with(self.private_text, data, hash_of(self.algorithm))
-      }
+      HS256, HS384, HS512 -> self.mac(data)
+      ES256 -> crypto.p256_sign(self.private_text, data)
+      ES384 -> crypto.p384_sign(self.private_text, data)
+      ES512 -> crypto.p521_sign(self.private_text, data)
+      EdDSA -> crypto.ed25519_sign(self.secret, data)
+      PS256, PS384, PS512 -> crypto.rsa_pss_sign(self.private_text, data, self.algorithm.hash())
+      RS256, RS384, RS512 -> crypto.rsa_sign_with(self.private_text, data, self.algorithm.hash())
     }
   }
 
@@ -232,29 +349,26 @@ type Key implements Keys {
       return self.secret.len() > 0 and crypto.equal(self.mac(data), signature)
     }
     match self.algorithm {
-      "ES256" -> crypto.p256_verify(self.public_text, data, signature)
-      "ES384" -> crypto.p384_verify(self.public_text, data, signature)
-      "ES512" -> crypto.p521_verify(self.public_text, data, signature)
-      "EdDSA" -> self.public_key.kind == "ed25519" and self.public_key.verify(data, signature)
-      _ -> if self.algorithm.starts_with("PS") {
-        crypto.rsa_pss_verify(self.public_text, data, signature, hash_of(self.algorithm))
-      } else {
-        crypto.rsa_verify_with(self.public_text, data, signature, hash_of(self.algorithm))
-      }
+      ES256 -> crypto.p256_verify(self.public_text, data, signature)
+      ES384 -> crypto.p384_verify(self.public_text, data, signature)
+      ES512 -> crypto.p521_verify(self.public_text, data, signature)
+      EdDSA -> self.public_key.kind == "ed25519" and self.public_key.verify(data, signature)
+      PS256, PS384, PS512 -> crypto.rsa_pss_verify(self.public_text, data, signature, self.algorithm.hash())
+      _ -> crypto.rsa_verify_with(self.public_text, data, signature, self.algorithm.hash())
     }
   }
 
   private fn mac(self, data: Bytes) -> Bytes {
     match self.algorithm {
-      "HS256" -> crypto.hmac_sha256(self.secret, data)
-      "HS384" -> crypto.hmac_sha384(self.secret, data)
+      HS256 -> crypto.hmac_sha256(self.secret, data)
+      HS384 -> crypto.hmac_sha384(self.secret, data)
       _ -> crypto.hmac_sha512(self.secret, data)
     }
   }
 
   // One key is used whatever `kid` says: the signature settles it.
-  fn matching(self, alg: String, _kid: String) -> List[Key] {
-    if same_algorithm(alg, self.algorithm) {
+  fn matching(self, algorithm: Algorithm, _kid: String) -> List[Key] {
+    if algorithm == self.algorithm {
       return [self]
     }
     []
@@ -295,72 +409,72 @@ type Key implements Keys {
 // HMAC with SHA-256: one secret, of 32 bytes or more, for who signs and
 // who checks. For your own site, where both are the same program.
 fn hs256(secret_text: String) -> Key! {
-  key("HS256", secret_text)
+  key(HS256, secret_text)
 }
 
 // HMAC with SHA-384: a secret of 48 bytes or more.
 fn hs384(secret_text: String) -> Key! {
-  key("HS384", secret_text)
+  key(HS384, secret_text)
 }
 
 // HMAC with SHA-512: a secret of 64 bytes or more.
 fn hs512(secret_text: String) -> Key! {
-  key("HS512", secret_text)
+  key(HS512, secret_text)
 }
 
 // RSA (PKCS#1 v1.5) with SHA-256, from a key in PEM: a private key, a
 // public one, or a certificate. What most sign-in services use.
 fn rs256(pem: String) -> Key! {
-  key("RS256", pem)
+  key(RS256, pem)
 }
 
 fn rs384(pem: String) -> Key! {
-  key("RS384", pem)
+  key(RS384, pem)
 }
 
 fn rs512(pem: String) -> Key! {
-  key("RS512", pem)
+  key(RS512, pem)
 }
 
 // RSA-PSS with SHA-256: RSA's newer form.
 fn ps256(pem: String) -> Key! {
-  key("PS256", pem)
+  key(PS256, pem)
 }
 
 fn ps384(pem: String) -> Key! {
-  key("PS384", pem)
+  key(PS384, pem)
 }
 
 fn ps512(pem: String) -> Key! {
-  key("PS512", pem)
+  key(PS512, pem)
 }
 
 // ECDSA on P-256 with SHA-256: short signatures, and known everywhere.
 fn es256(pem: String) -> Key! {
-  key("ES256", pem)
+  key(ES256, pem)
 }
 
 // ECDSA on P-384 with SHA-384.
 fn es384(pem: String) -> Key! {
-  key("ES384", pem)
+  key(ES384, pem)
 }
 
 // ECDSA on P-521 with SHA-512.
 fn es512(pem: String) -> Key! {
-  key("ES512", pem)
+  key(ES512, pem)
 }
 
 // Ed25519: the best choice when both sides are yours.
 fn eddsa(pem: String) -> Key! {
-  key("EdDSA", pem)
+  key(EdDSA, pem)
 }
 
 /*
-  A key for the algorithm with this name, from text: the secret for HMAC;
-  PEM for the others (a private key, a public one or a certificate), or a
-  JSON Web Key.
+  A key for this algorithm, from text: the secret for HMAC; PEM for the
+  others (a private key, a public one or a certificate), or a JSON Web Key.
+  An algorithm that comes from a setting is `Algorithm.from(text)`.
 */
-fn key(algorithm: String, text: String) -> Key! {
+fn key(algorithm: Algorithm, text: String) -> Key! {
   read_key(algorithm, text, false)
 }
 
@@ -369,30 +483,29 @@ fn key(algorithm: String, text: String) -> Key! {
   RSA from 1024 bits. Short keys can be guessed, and whoever guesses yours
   makes tokens for anyone. Only for someone else's system that can't change.
 */
-fn weak_key(algorithm: String, text: String) -> Key! {
+fn weak_key(algorithm: Algorithm, text: String) -> Key! {
   read_key(algorithm, text, true)
 }
 
-// An HMAC key from bytes: `jwt.secret("HS256", crypto.random_bytes(32))`.
-fn secret(algorithm: String, data: Bytes) -> Key! {
+// An HMAC key from bytes: `jwt.secret(jwt.HS256, crypto.random_bytes(32))`.
+fn secret(algorithm: Algorithm, data: Bytes) -> Key! {
   secret_key(algorithm, data, false)
 }
 
 /*
   A new key, from the system's secure random generator. Pairs of keys are
   named after their thumbprint. An RSA key has 2048 bits, and takes about
-  0.1 s; for a larger one, `jwt.key("RS256", crypto.rsa_generate(4096))`.
+  0.1 s; for a larger one, `jwt.key(jwt.RS256, crypto.rsa_generate(4096))`.
 */
-fn generate(algorithm: String) -> Key! {
-  known(algorithm)
+fn generate(algorithm: Algorithm) -> Key! {
   let made = match algorithm {
-    "HS256" -> return secret(algorithm, crypto.random_bytes(32))
-    "HS384" -> return secret(algorithm, crypto.random_bytes(48))
-    "HS512" -> return secret(algorithm, crypto.random_bytes(64))
-    "ES256" -> x509.generate_p256()
-    "ES384" -> x509.generate_p384()
-    "ES512" -> x509.generate_p521()
-    "EdDSA" -> x509.generate_ed25519()
+    HS256 -> return secret(algorithm, crypto.random_bytes(32))
+    HS384 -> return secret(algorithm, crypto.random_bytes(48))
+    HS512 -> return secret(algorithm, crypto.random_bytes(64))
+    ES256 -> x509.generate_p256()
+    ES384 -> x509.generate_p384()
+    ES512 -> x509.generate_p521()
+    EdDSA -> x509.generate_ed25519()
     _ -> x509.generate_rsa(MIN_RSA)
   }
   let k = private_key(algorithm, made, false)
@@ -404,25 +517,17 @@ fn generate(algorithm: String) -> Key! {
   module. `public_pem` is its public key, and `sign` asks for the signature
   of the bytes it's given.
 */
-fn signed_by(algorithm: String, public_pem: String, sign: fn(Bytes) -> Bytes!) -> Key! {
+fn signed_by(algorithm: Algorithm, public_pem: String, sign: fn(Bytes) -> Bytes!) -> Key! {
   var k = key(algorithm, public_pem).public()
   k.signer = [sign]
   k
 }
 
-private fn known(algorithm: String) -> ! {
-  if not ALGORITHMS.contains(algorithm) {
-    let extra = if algorithm.lower() == "none" { ": a token without a signature proves nothing" } else { "" }
-    bad_key("there's no algorithm {shown(algorithm)} here{extra}. There are {ALGORITHMS.join(", ")}")?
-  }
-}
-
-private fn read_key(algorithm: String, text: String, weak: Bool) -> Key! {
-  known(algorithm)
+private fn read_key(algorithm: Algorithm, text: String, weak: Bool) -> Key! {
   if looks_like_jwk(text) {
-    return read_jwk(text, algorithm, "", weak)
+    return read_jwk(text, algorithm, none, weak)
   }
-  if algorithm.starts_with("HS") {
+  if algorithm.is_secret() {
     return secret_key(algorithm, text.to_bytes(), weak)
   }
 
@@ -435,7 +540,7 @@ private fn read_key(algorithm: String, text: String, weak: Bool) -> Key! {
 // A private key from PEM, with x509's failures as this package's.
 private fn private_from(text: String) -> x509.PrivateKey! {
   x509.private_key_pem(text) catch e {
-    return Invalid("jwt: the private key can't be read: {e.message}", {"reason": "key"})
+    return Invalid("jwt: the private key can't be read: {e.message}", {"reason": WrongKey.text()})
   }
 }
 
@@ -443,12 +548,12 @@ private fn private_from(text: String) -> x509.PrivateKey! {
 private fn public_from(text: String) -> x509.PublicKey! {
   if text.contains("-----BEGIN CERTIFICATE-----") {
     let certificate = x509.parse_pem(text) catch e {
-      return Invalid("jwt: the certificate can't be read: {e.message}", {"reason": "key"})
+      return Invalid("jwt: the certificate can't be read: {e.message}", {"reason": WrongKey.text()})
     }
     return certificate.public_key
   }
   x509.public_key_pem(text) catch e {
-    return Invalid("jwt: the public key can't be read: {e.message}", {"reason": "key"})
+    return Invalid("jwt: the public key can't be read: {e.message}", {"reason": WrongKey.text()})
   }
 }
 
@@ -461,14 +566,13 @@ private fn looks_like_jwk(text: String) -> Bool {
   and is told "HS256" by the token would take its own public key, which
   everybody has, for the secret (CVE-2015-9235).
 */
-private fn secret_key(algorithm: String, data: Bytes, weak: Bool) -> Key! {
-  known(algorithm)
-  if not algorithm.starts_with("HS") {
+private fn secret_key(algorithm: Algorithm, data: Bytes, weak: Bool) -> Key! {
+  if not algorithm.is_secret() {
     bad_key("{algorithm} takes a key in PEM, not a secret")?
   }
   let least = match algorithm {
-    "HS256" -> 32
-    "HS384" -> 48
+    HS256 -> 32
+    HS384 -> 48
     _ -> 64
   }
 
@@ -492,7 +596,7 @@ private fn is_public_der(data: Bytes) -> Bool {
   }
 }
 
-private fn private_key(algorithm: String, p: x509.PrivateKey, weak: Bool) -> Key! {
+private fn private_key(algorithm: Algorithm, p: x509.PrivateKey, weak: Bool) -> Key! {
   var k = public_key_for(algorithm, p.public_key()?, weak)
 
   // For elliptic curves the older form, which has the public key inside:
@@ -504,12 +608,12 @@ private fn private_key(algorithm: String, p: x509.PrivateKey, weak: Bool) -> Key
   k
 }
 
-private fn public_key_for(algorithm: String, p: x509.PublicKey, weak: Bool) -> Key! {
+private fn public_key_for(algorithm: Algorithm, p: x509.PublicKey, weak: Bool) -> Key! {
   let kind = match algorithm {
-    "ES256" -> "p256"
-    "ES384" -> "p384"
-    "ES512" -> "p521"
-    "EdDSA" -> "ed25519"
+    ES256 -> "p256"
+    ES384 -> "p384"
+    ES512 -> "p521"
+    EdDSA -> "ed25519"
     _ -> "rsa"
   }
   if p.kind != kind {
@@ -571,26 +675,14 @@ private fn is_roca(modulus: Bytes) -> Bool {
   true
 }
 
-private fn hash_of(algorithm: String) -> crypto.Hash {
-  if algorithm.ends_with("256") {
-    return crypto.Sha256
-  }
-  algorithm.ends_with("384") ? crypto.Sha384 : crypto.Sha512
-}
-
 // The size of r and of s in an ECDSA signature; 0 for the others.
-private fn half_of(algorithm: String) -> Int {
+private fn half_of(algorithm: Algorithm) -> Int {
   match algorithm {
-    "ES256" -> 32
-    "ES384" -> 48
-    "ES512" -> 66
+    ES256 -> 32
+    ES384 -> 48
+    ES512 -> 66
     _ -> 0
   }
-}
-
-// RFC 9864 calls Ed25519's algorithm by its own name, older programs EdDSA.
-private fn same_algorithm(said: String, algorithm: String) -> Bool {
-  said == algorithm or algorithm == "EdDSA" and said == "Ed25519"
 }
 
 // ================================================================ JSON Web Keys
@@ -621,19 +713,19 @@ private type RawJwk {
 /*
   A key from a JSON Web Key (RFC 7517), private or public. Its algorithm is
   what "alg" says, or the only one its curve has. An RSA key or a secret
-  without "alg" could be for several: say which with `jwt.key("PS256", text)`.
+  without "alg" could be for several: say which with `jwt.key(jwt.PS256, text)`.
 */
 fn jwk(text: String) -> Key! {
-  read_jwk(text, "", "", false)
+  read_jwk(text, none, none, false)
 }
 
-// `wanted`: the algorithm it must be for, "" for the one it says. `rsa`:
-// the algorithm of an RSA key that doesn't say, "" to refuse it.
-private fn read_jwk(text: String, wanted: String, rsa: String, weak: Bool) -> Key! {
+// `wanted`: the algorithm it must be for, none for the one it says. `rsa`:
+// the algorithm of an RSA key that doesn't say, none to refuse it.
+private fn read_jwk(text: String, wanted: Algorithm?, rsa: Algorithm?, weak: Bool) -> Key! {
   let read: RawJwk? = json.decode(text)
   let j = match read {
     some(j) -> j
-    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": "key"})
+    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": WrongKey.text()})
   }
   if (j.use ?? "sig") != "sig" {
     bad_key("the key is for {shown(j.use ?? "")}, not for signing (\"use\")")?
@@ -654,36 +746,55 @@ private fn read_jwk(text: String, wanted: String, rsa: String, weak: Bool) -> Ke
   k.named(j.kid ?? "")
 }
 
-private fn jwk_algorithm(j: RawJwk, wanted: String, rsa: String) -> String! {
+private fn jwk_algorithm(j: RawJwk, wanted: Algorithm?, rsa: Algorithm?) -> Algorithm! {
   let curve = j.crv ?? ""
-  let family = match "{j.kty} {curve}" {
-    "EC P-256" -> ["ES256"]
-    "EC P-384" -> ["ES384"]
-    "EC P-521" -> ["ES512"]
-    "OKP Ed25519" -> ["EdDSA"]
-    "RSA " -> ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]
-    "oct " -> ["HS256", "HS384", "HS512"]
+  let family: List[Algorithm] = match "{j.kty} {curve}" {
+    "EC P-256" -> [ES256]
+    "EC P-384" -> [ES384]
+    "EC P-521" -> [ES512]
+    "OKP Ed25519" -> [EdDSA]
+    "RSA " -> [RS256, RS384, RS512, PS256, PS384, PS512]
+    "oct " -> [HS256, HS384, HS512]
     _ -> []
   }
   if family.len() == 0 {
     bad_key("keys of the kind {shown("{j.kty} {curve}".trim())} can't be used")?
   }
 
-  var says = j.alg ?? ""
-  if says == "Ed25519" {
-    says = "EdDSA"
+  // What it says, or what it must be when it doesn't.
+  let said = j.alg ?? ""
+  var found = algorithm_named(said)
+  if said == "" {
+    let only = if family.len() == 1 { family.first() } else if j.kty == "RSA" { rsa } else { none }
+    match wanted {
+      some(_) -> found = wanted
+      none -> found = only
+    }
   }
-  if says == "" {
-    says = if wanted != "" { wanted } else if family.len() == 1 { family[0] } else if j.kty == "RSA" { rsa } else { "" }
+
+  match found {
+    some(a) -> {
+      if family.contains(a) and a == (wanted ?? a) {
+        return a
+      }
+    }
+    none -> {}
   }
-  if says == "" {
-    bad_key("the key doesn't say its algorithm (\"alg\"): say it, like jwt.key(\"{family[0]}\", text)")?
+  let need = match wanted {
+    some(a) -> {
+      if said == "" {
+        bad_key("keys of the kind {shown("{j.kty} {curve}".trim())} are for {listed(family)}, not for {a}")?
+      }
+      a.text()
+    }
+    none -> {
+      if said == "" {
+        bad_key("the key doesn't say its algorithm (\"alg\"): say it, like jwt.key(jwt.{family[0]}, text)")?
+      }
+      listed(family)
+    }
   }
-  if not family.contains(says) or wanted != "" and says != wanted {
-    let need = if wanted != "" { wanted } else { family.join(", ") }
-    bad_key("the key says it's for {shown(says)}, and needs to be for {need}")?
-  }
-  says
+  Invalid("jwt: the key says it's for {shown(said)}, and needs to be for {need}", {"reason": WrongKey.text()})
 }
 
 private fn part(text: String?, name: String) -> Bytes! {
@@ -694,7 +805,7 @@ private fn part(text: String?, name: String) -> Bytes! {
   b
 }
 
-private fn rsa_from(algorithm: String, j: RawJwk, weak: Bool) -> Key! {
+private fn rsa_from(algorithm: Algorithm, j: RawJwk, weak: Bool) -> Key! {
   let n = part(j.n, "n")
   let e = part(j.e, "e")
   if (j.d ?? "") == "" {
@@ -717,7 +828,7 @@ private fn rsa_from(algorithm: String, j: RawJwk, weak: Bool) -> Key! {
   private_key(algorithm, private_from(x509.pem("RSA PRIVATE KEY", sequence(parts)))?, weak)
 }
 
-private fn curve_from(algorithm: String, j: RawJwk) -> Key! {
+private fn curve_from(algorithm: Algorithm, j: RawJwk) -> Key! {
   // std/crypto reads these: the size of the numbers, the point on its
   // curve, and "d" as the private key of that very point.
   let text = json.encode(CurveJwk("EC", j.crv ?? "", j.x ?? "", j.y ?? "", j.d))
@@ -725,12 +836,12 @@ private fn curve_from(algorithm: String, j: RawJwk) -> Key! {
     bad_key("a part of the key isn't base64url")?
   }
   let read: String! = match algorithm {
-    "ES256" -> crypto.p256_from_jwk(text)
-    "ES384" -> crypto.p384_from_jwk(text)
+    ES256 -> crypto.p256_from_jwk(text)
+    ES384 -> crypto.p384_from_jwk(text)
     _ -> crypto.p521_from_jwk(text)
   }
   let pem = read catch e {
-    return Invalid("jwt: the key can't be read: {e.message}", {"reason": "key"})
+    return Invalid("jwt: the key can't be read: {e.message}", {"reason": WrongKey.text()})
   }
   read_key(algorithm, pem, false)
 }
@@ -743,7 +854,7 @@ private type CurveJwk {
   d: String?
 }
 
-private fn ed25519_from(algorithm: String, j: RawJwk) -> Key! {
+private fn ed25519_from(algorithm: Algorithm, j: RawJwk) -> Key! {
   let x = part(j.x, "x")
   if x.len() != 32 {
     bad_key("\"x\" must be 32 bytes, in base64url")?
@@ -793,10 +904,10 @@ private type Members {
 private fn members(k: Key) -> Members! {
   let point = k.public_key.key
   match k.algorithm {
-    "ES256" -> on_curve("P-256", point, 32)
-    "ES384" -> on_curve("P-384", point, 48)
-    "ES512" -> on_curve("P-521", point, 66)
-    "EdDSA" -> Members(crv: "Ed25519", x: base64.url_encode(point))
+    ES256 -> on_curve("P-256", point, 32)
+    ES384 -> on_curve("P-384", point, 48)
+    ES512 -> on_curve("P-521", point, 66)
+    EdDSA -> Members(crv: "Ed25519", x: base64.url_encode(point))
     _ -> if k.is_secret() {
       Members()
     } else {
@@ -808,10 +919,10 @@ private fn members(k: Key) -> Members! {
 
 // "oct", "RSA", "EC" or "OKP": the kind of key, as a JSON Web Key says it.
 private fn kty_of(k: Key) -> String {
-  match k.algorithm.slice(0, 2) {
-    "HS" -> "oct"
-    "ES" -> "EC"
-    "Ed" -> "OKP"
+  match k.algorithm {
+    HS256, HS384, HS512 -> "oct"
+    ES256, ES384, ES512 -> "EC"
+    EdDSA -> "OKP"
     _ -> "RSA"
   }
 }
@@ -827,7 +938,7 @@ private fn write_jwk(k: Key, whole: Bool) -> String! {
   if k.id != "" {
     out = out.string("kid", k.id)
   }
-  out = out.string("use", "sig").string("alg", k.algorithm)
+  out = out.string("use", "sig").string("alg", k.algorithm.text())
 
   let parts = [["crv", m.crv], ["x", m.x], ["y", m.y], ["n", m.n], ["e", m.e]]
   for p in parts {
@@ -850,8 +961,8 @@ private fn private_members(k: Key) -> List[List[String]]! {
     "OKP" -> [["d", base64.url_encode(k.secret)]]
     "EC" -> {
       let text = match k.algorithm {
-        "ES256" -> crypto.p256_to_jwk(k.private_text)
-        "ES384" -> crypto.p384_to_jwk(k.private_text)
+        ES256 -> crypto.p256_to_jwk(k.private_text)
+        ES384 -> crypto.p384_to_jwk(k.private_text)
         _ -> crypto.p521_to_jwk(k.private_text)
       }
       let written: CurveJwk? = json.decode(text)
@@ -884,8 +995,8 @@ type KeySet implements Keys {
   // The keys of a JSON Web Key Set that were left out, and why.
   skipped: List[String] = []
 
-  fn matching(self, alg: String, kid: String) -> List[Key] {
-    pick(self.list, alg, kid)
+  fn matching(self, algorithm: Algorithm, kid: String) -> List[Key] {
+    pick(self.list, algorithm, kid)
   }
 
   // The first key: the one to sign with.
@@ -908,11 +1019,11 @@ type KeySet implements Keys {
   The keys for a token. With a `kid`: the ones of that name, or else the
   ones without a name. Without: any. Always and only for this algorithm.
 */
-private fn pick(keys: List[Key], alg: String, kid: String) -> List[Key] {
+private fn pick(keys: List[Key], algorithm: Algorithm, kid: String) -> List[Key] {
   var named: List[Key] = []
   var others: List[Key] = []
   for k in keys {
-    if not same_algorithm(alg, k.algorithm) {
+    if k.algorithm != algorithm {
       continue
     }
     if kid == "" or k.id == kid {
@@ -961,15 +1072,15 @@ type SetRules {
   max_keys: Int = 1000
 
   // The algorithms to take. Keys for others are left out.
-  algorithms: List[String] = ALGORITHMS
+  algorithms: List[Algorithm] = ALGORITHMS
 
-  // The algorithm of an RSA key that doesn't say its own. "": left out.
-  rsa: String = ""
+  // The algorithm of an RSA key that doesn't say its own. none: left out.
+  rsa: Algorithm? = none
 }
 
 fn jwks_with(text: String, rules: SetRules) -> KeySet! {
   let read = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 16)) catch e {
-    return Invalid("jwt: the key set isn't JSON: {e.message}", {"reason": "key"})
+    return Invalid("jwt: the key set isn't JSON: {e.message}", {"reason": WrongKey.text()})
   }
   let items = (read.get("keys") ?? jsonvalue.string("")).as_array() ?? []
   if items.len() > rules.max_keys {
@@ -991,11 +1102,11 @@ fn jwks_with(text: String, rules: SetRules) -> KeySet! {
   var list: List[Key] = []
   var skipped: List[String] = []
   for item in items {
-    match read_jwk(item.encode(), "", rules.rsa, false) {
+    match read_jwk(item.encode(), none, rules.rsa, false) {
       ok(k) -> if rules.algorithms.contains(k.algorithm) {
         list.push(k)
       } else {
-        skipped.push("jwt: the key is for {k.algorithm}, which isn't one of {rules.algorithms.join(", ")}")
+        skipped.push("jwt: the key is for {k.algorithm}, which isn't one of {listed(rules.algorithms)}")
       }
       err(e) -> skipped.push(e.message)
     }
@@ -1010,6 +1121,58 @@ fn jwks_with(text: String, rules: SetRules) -> KeySet! {
 }
 
 // ================================================================ making tokens: Claims
+
+// What a token is for (`typ`, in its header), so that one kind isn't taken
+// for another.
+enum TokenType {
+  // It doesn't say.
+  NoType
+
+  // "JWT": what tokens say when nobody says otherwise.
+  Jwt
+
+  // "at+jwt": OAuth's access tokens (RFC 9068).
+  AccessToken
+
+  // "logout+jwt": OpenID Connect's notice that somebody signed out.
+  LogoutToken
+
+  // "dpop+jwt": the proof that who sends a token owns its key (RFC 9449).
+  DpopProof
+
+  // "secevent+jwt": news about an account (RFC 8417).
+  SecurityEvent
+
+  // Any other: OtherType("order+jwt").
+  OtherType(name: String)
+
+  // As the header writes it: "at+jwt". "" for NoType.
+  fn text(self) -> String {
+    match self {
+      NoType -> ""
+      Jwt -> "JWT"
+      AccessToken -> "at+jwt"
+      LogoutToken -> "logout+jwt"
+      DpopProof -> "dpop+jwt"
+      SecurityEvent -> "secevent+jwt"
+      OtherType(name) -> name
+    }
+  }
+
+  // From a header: capitals don't matter, and "application/" may be left
+  // out (RFC 7515, 4.1.9).
+  fn from(text: String) -> TokenType {
+    match media_type(text) {
+      "" -> NoType
+      "jwt" -> Jwt
+      "at+jwt" -> AccessToken
+      "logout+jwt" -> LogoutToken
+      "dpop+jwt" -> DpopProof
+      "secevent+jwt" -> SecurityEvent
+      _ -> OtherType(text)
+    }
+  }
+}
 
 /*
   A token to make. Start with `jwt.claims(value)`:
@@ -1033,7 +1196,7 @@ type Claims {
   // Seconds a token lasts; 0: it says nothing about it.
   lifetime: Int = 3600
   clock: Int = -1
-  kind: String = "JWT"
+  kind: TokenType = Jwt
 
   // A claim of its own, one of the standard ones or not.
   fn claim(self, name: String, value: Json) -> Claims {
@@ -1097,11 +1260,11 @@ type Claims {
     self.id(crypto.random_bytes(16).hex())
   }
 
-  // What kind of token it is (`typ`): "at+jwt" for an access token. A guard
-  // that asks for a type takes no other.
-  fn typ(self, name: String) -> Claims {
+  // What kind of token it is (`typ`): AccessToken, say. A guard that asks
+  // for a type takes no other.
+  fn typ(self, kind: TokenType) -> Claims {
     var c = self
-    c.kind = name
+    c.kind = kind
     c
   }
 
@@ -1122,10 +1285,10 @@ type Claims {
   // The token, signed.
   fn sign(self, key: Key) -> String! {
     let body = self.json()
-    if self.headers.len() == 0 and self.kind == "JWT" {
+    if self.headers.len() == 0 and self.kind == Jwt {
       return seal(token_header(key), base64.url_encode(body.to_bytes()), key)
     }
-    Payload(data: body.to_bytes(), headers: self.headers, kind: self.kind).sign(key)
+    Payload(data: body.to_bytes(), headers: self.headers, kind: self.kind.text()).sign(key)
   }
 
   // The token, encrypted for whoever has the same secret, who also knows by
@@ -1134,7 +1297,7 @@ type Claims {
     if not lock.is_secret() {
       bad_key("a token that's only encrypted with a public key could come from anyone: use sign_and_encrypt")?
     }
-    Payload(data: self.json().to_bytes(), headers: self.headers, kind: self.kind).encrypt(lock)
+    Payload(data: self.json().to_bytes(), headers: self.headers, kind: self.kind.text()).encrypt(lock)
   }
 
   // The token signed, then encrypted: only who has the lock's key can read
@@ -1163,7 +1326,7 @@ type Claims {
 
     // What a guard could never read is refused here.
     standard(text) catch _ {
-      return Invalid("jwt: a standard claim has the wrong kind of value: iss, sub and jti are text, aud is text or a list of texts, exp, nbf and iat are numbers", {"reason": "settings"})
+      return Invalid("jwt: a standard claim has the wrong kind of value: iss, sub and jti are text, aud is text or a list of texts, exp, nbf and iat are numbers", {"reason": BadSetting.text()})
     }
     text
   }
@@ -1258,7 +1421,7 @@ fn claims(value: Json) -> Claims {
 // The same from the text of a JSON object. Invalid when it isn't one.
 fn claims_json(text: String) -> Claims! {
   let tree = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error")) catch e {
-    return Invalid("jwt: the claims aren't JSON: {e.message}", {"reason": "settings"})
+    return Invalid("jwt: the claims aren't JSON: {e.message}", {"reason": BadSetting.text()})
   }
   Claims(tree.encode())
 }
@@ -1288,8 +1451,16 @@ private fn token_header(key: Key) -> String {
   doesn't say.
 */
 type Token {
-  algorithm: String = ""
+  // How it was signed; none when it was only encrypted (`sealed`), or, by
+  // `unverified`, when it names an algorithm that isn't here.
+  algorithm: Algorithm? = none
+
+  // How it was encrypted; none when it wasn't.
+  encryption: Encryption? = none
   key_id: String = ""
+
+  // The header's own words, `alg` and `typ`: `token_type()` reads `kind`.
+  alg: String = ""
   kind: String = ""
 
   issuer: String = ""
@@ -1303,13 +1474,18 @@ type Token {
   // All the claims, as JSON text.
   payload: String = ""
 
+  // What it's for: AccessToken, Jwt...
+  fn token_type(self) -> TokenType {
+    TokenType.from(self.kind)
+  }
+
   // The claims as your own type: `let s: Session = token.read()`. A field
   // the token doesn't have needs a default, or a `T?`.
   fn read[T](self) -> T! {
     let read: T? = json.decode(self.payload)
     match read {
       some(value) -> value
-      none -> Unauthorized("jwt: the claims don't fit the type: a field is missing, or has another kind of value", {"reason": "claims"})
+      none -> Unauthorized("jwt: the claims don't fit the type: a field is missing, or has another kind of value", {"reason": UnfitClaims.text()})
     }
   }
 
@@ -1386,7 +1562,7 @@ private fn standard(payload: String) -> Token! {
   let many: ManyFor? = json.decode(payload)
   match many {
     some(c) -> token_from(OneFor(c.iss, c.sub, none, c.jti, c.exp, c.nbf, c.iat), c.aud ?? [], payload)
-    none -> Unauthorized("jwt: the claims aren't a JSON object, or a standard one has the wrong kind of value", {"reason": "malformed"})
+    none -> Unauthorized("jwt: the claims aren't a JSON object, or a standard one has the wrong kind of value", {"reason": Malformed.text()})
   }
 }
 
@@ -1408,7 +1584,7 @@ private fn moment(seconds: Float?) -> Int?! {
   match seconds {
     some(x) -> {
       if x.abs() > 9_000_000_000_000_000.0 {
-        refuse("malformed", "a time in the token is out of range")?
+        refuse(Malformed, "a time in the token is out of range")?
       }
       let whole: Int? = x.floor().to_int()
       whole
@@ -1426,7 +1602,8 @@ fn unverified(token: String) -> Token! {
   let p = split(token)
   let head = read_header(p.head)
   var t = standard(text_in(p.body)?)
-  t.algorithm = head.alg
+  t.algorithm = algorithm_named(head.alg)
+  t.alg = head.alg
   t.key_id = head.kid ?? ""
   t.kind = head.typ ?? ""
   t
@@ -1455,7 +1632,9 @@ type Guard {
   every_audience: Bool = false
   any_audience: Bool = false
   subjects: List[String] = []
-  types: List[String] = ["", "JWT", "at+jwt"]
+
+  // Empty: no type, Jwt and AccessToken.
+  types: List[TokenType] = []
   wanted: List[Extra] = []
   scopes: List[String] = []
   checks: List[fn(Token) -> !] = []
@@ -1511,15 +1690,12 @@ type Guard {
     g
   }
 
-  // The only kind of token to take (`typ`). Otherwise no type, "JWT" and
-  // "at+jwt" are, so that a sign-out notice isn't taken for a sign-in.
+  // The only kind of token to take (`typ`). Otherwise NoType, Jwt and
+  // AccessToken are, so that a sign-out notice isn't taken for a sign-in.
   // Called again, one of them is enough.
-  fn typ(self, name: String) -> Guard {
+  fn typ(self, kind: TokenType) -> Guard {
     var g = self
-    if g.types.contains("") {
-      g.types = []
-    }
-    g.types.push(name)
+    g.types.push(kind)
     g
   }
 
@@ -1622,7 +1798,7 @@ type Guard {
   // Checks everything, and gives the token.
   fn verify(self, token: String) -> Token! {
     if token.len() > self.max_bytes {
-      refuse("too_large", "the token has {token.len()} bytes, more than {self.max_bytes}")?
+      refuse(TooLarge, "the token has {token.len()} bytes, more than {self.max_bytes}")?
     }
     if self.locks.len() == 0 {
       return self.open(token)
@@ -1631,10 +1807,13 @@ type Guard {
     let opened = open_compact(token, self.locks, [])
     let text = opened.payload.to_string() ?? ""
     if self.signed {
-      return self.open(text)
+      var inner = self.open(text)
+      inner.encryption = opened.encryption
+      return inner
     }
     var t = standard(text)
-    t.algorithm = opened.algorithm
+    t.encryption = opened.encryption
+    t.alg = text_of(opened.header, "alg")
     t.key_id = opened.key_id
     t.kind = opened.kind
     self.judge(t)
@@ -1647,30 +1826,28 @@ type Guard {
     let p = split(token)
     let head = read_header(p.head)
     match head.crit {
-      some(names) -> refuse("critical", "the token needs {shown(names.join(", "))} understood (\"crit\"), and it isn't here")?
+      some(names) -> refuse(UnknownCritical, "the token needs {shown(names.join(", "))} understood (\"crit\"), and it isn't here")?
       none -> {}
     }
-    let alg = head.alg
     let kid = head.kid ?? ""
-    if not ALGORITHMS.contains(alg) and alg != "Ed25519" {
-      refuse("algorithm", "the token says it's signed with {shown(alg)}, which isn't accepted")?
-    }
+    let algorithm = accepted(head.alg, "token")
 
     let signature = decoded(p.signature) ?? "".to_bytes()
     if signature.len() == 0 {
-      refuse("malformed", "the token has no signature, or one that isn't base64url")?
+      refuse(Malformed, "the token has no signature, or one that isn't base64url")?
     }
-    let fitting = self.keys.matching(alg, kid)
+    let fitting = self.keys.matching(algorithm, kid)
     if fitting.len() == 0 {
       let named = if kid == "" { "" } else { " called {shown(kid)}" }
-      refuse("key", "no key{named} is for the algorithm {shown(alg)}, which the token says it's signed with")?
+      refuse(WrongKey, "no key{named} is for the algorithm {shown(head.alg)}, which the token says it's signed with")?
     }
-    if not signed_by_one(fitting, alg, p.signed, signature) {
-      refuse("signature", "the signature isn't right: another key signed the token, or it was changed")?
+    if not signed_by_one(fitting, algorithm, p.signed, signature) {
+      refuse(BadSignature, "the signature isn't right: another key signed the token, or it was changed")?
     }
 
     var t = standard(text_in(p.body)?)
-    t.algorithm = alg
+    t.algorithm = algorithm
+    t.alg = head.alg
     t.key_id = kid
     t.kind = head.typ ?? ""
     self.judge(t)
@@ -1680,7 +1857,7 @@ type Guard {
   // Everything but the signature.
   private fn judge(self, t: Token) -> ! {
     if not has_type(self.types, t.kind) {
-      refuse("type", "the token is a {shown(t.kind)}, which isn't accepted: say which with typ(...)")?
+      refuse(WrongType, "the token is a {shown(t.kind)}, which isn't accepted: say which with typ(...)")?
     }
     self.judge_times(t)?
     self.judge_names(t)?
@@ -1694,43 +1871,43 @@ type Guard {
     let now = if self.clock >= 0 { self.clock } else { now_seconds() }
     match t.expires_at {
       some(at) -> if now >= at + self.leeway_seconds {
-        refuse("expired", "the token expired {now - at} seconds ago")?
+        refuse(Expired, "the token expired {now - at} seconds ago")?
       }
       none -> if self.must_expire {
-        refuse("no_expiry", "the token doesn't say when it expires (\"exp\")")?
+        refuse(NoExpiry, "the token doesn't say when it expires (\"exp\")")?
       }
     }
 
     match t.not_before {
       some(at) -> if now < at - self.leeway_seconds {
-        refuse("not_yet", "the token isn't good for another {at - now} seconds")?
+        refuse(NotYetValid, "the token isn't good for another {at - now} seconds")?
       }
       none -> if self.need_not_before {
-        refuse("not_yet", "the token doesn't say when it starts (\"nbf\")")?
+        refuse(NotYetValid, "the token doesn't say when it starts (\"nbf\")")?
       }
     }
 
     match t.issued_at {
       some(at) -> {
         if self.check_issued and now < at - self.leeway_seconds {
-          refuse("future", "the token was made {at - now} seconds in the future")?
+          refuse(FromTheFuture, "the token was made {at - now} seconds in the future")?
         }
         if self.max_age_seconds > 0 and now > at + self.max_age_seconds + self.leeway_seconds {
-          refuse("too_old", "the token was made {now - at} seconds ago, more than {self.max_age_seconds}")?
+          refuse(TooOld, "the token was made {now - at} seconds ago, more than {self.max_age_seconds}")?
         }
       }
       none -> if self.max_age_seconds > 0 {
-        refuse("too_old", "the token doesn't say when it was made (\"iat\")")?
+        refuse(TooOld, "the token doesn't say when it was made (\"iat\")")?
       }
     }
   }
 
   private fn judge_names(self, t: Token) -> ! {
     if self.issuers.len() > 0 and (t.issuer == "" or not self.issuers.contains(t.issuer)) {
-      refuse("issuer", "the token is from {shown(t.issuer)}, not from {self.issuers.join(" or ")}")?
+      refuse(WrongIssuer, "the token is from {shown(t.issuer)}, not from {self.issuers.join(" or ")}")?
     }
     if self.subjects.len() > 0 and (t.subject == "" or not self.subjects.contains(t.subject)) {
-      refuse("subject", "the token is about {shown(t.subject)}")?
+      refuse(WrongSubject, "the token is about {shown(t.subject)}")?
     }
     if self.any_audience {
       return
@@ -1739,7 +1916,7 @@ type Guard {
     let whose = shown(t.audience.join(", "))
     if self.audiences.len() == 0 {
       if t.audience.len() > 0 {
-        refuse("audience", "the token is for {whose}: say who you are with audience(...)")?
+        refuse(WrongAudience, "the token is for {whose}: say who you are with audience(...)")?
       }
       return
     }
@@ -1750,7 +1927,7 @@ type Guard {
       }
     }
     if found == 0 or self.every_audience and found < self.audiences.len() {
-      refuse("audience", "the token is for {whose}, not for {self.audiences.join(self.every_audience ? " and " : " or ")}")?
+      refuse(WrongAudience, "the token is for {whose}, not for {self.audiences.join(self.every_audience ? " and " : " or ")}")?
     }
   }
 
@@ -1761,12 +1938,12 @@ type Guard {
         none -> false
       }
       if not right {
-        refuse("claim", "the claim {shown(w.name)} isn't {shown(w.text)}")?
+        refuse(WrongClaim, "the claim {shown(w.name)} isn't {shown(w.text)}")?
       }
     }
     for name in self.scopes {
       if not t.has_scope(name) {
-        return Forbidden("jwt: the token doesn't allow {shown(name)} (\"scope\")", {"reason": "scope"})
+        return Forbidden("jwt: the token doesn't allow {shown(name)} (\"scope\")", {"reason": MissingScope.text()})
       }
     }
   }
@@ -1781,7 +1958,7 @@ type Guard {
   }
 
   // Called with every refusal of a web request, which says why: visitors
-  // aren't told. `e.fields["reason"]` is the check that failed.
+  // aren't told. `jwt.reason(e)` is the check that failed.
   fn log(self, write: fn(Error)) -> Guard {
     var g = self
     g.loggers.push(write)
@@ -1824,7 +2001,7 @@ type Guard {
   private fn verify_sent(self, sent: String) -> Token! {
     let token = bearer(sent)
     if token == "" {
-      refuse("missing", "the request has no token")?
+      refuse(NoToken, "the request has no token")?
     }
     self.verify(token)
   }
@@ -1994,7 +2171,7 @@ type Payload {
   }
 
   private fn signing_header(self, key: Key) -> String! {
-    var out = [Extra("alg", quoted(key.algorithm))]
+    var out = [Extra("alg", quoted(key.algorithm.text()))]
     if self.with_key {
       out.push(Extra("jwk", key.jwk()?))
     } else if key.id != "" {
@@ -2084,8 +2261,13 @@ fn payload(data: Bytes) -> Payload {
 // A message that was checked or decrypted.
 type Opened {
   payload: Bytes
-  algorithm: String
+
+  // How it was signed (`open`), or encrypted (`decrypt`); the other is none.
+  algorithm: Algorithm?
+  encryption: Encryption?
   key_id: String
+
+  // What the message is (`typ`), as it was written.
   kind: String
 
   // The whole header: only its protected part when there's another.
@@ -2135,7 +2317,7 @@ fn open_with(text: String, keys: Keys, rules: Rules) -> Opened! {
   match tree.get("signatures") {
     some(several) -> {
       if tree.has("signature") or tree.has("protected") or tree.has("header") {
-        refuse("malformed", "the message has both one signature and several")?
+        refuse(Malformed, "the message has both one signature and several")?
       }
       for item in several.items() {
         list.push(signature_from(item))
@@ -2144,7 +2326,7 @@ fn open_with(text: String, keys: Keys, rules: Rules) -> Opened! {
     none -> list.push(signature_from(tree))
   }
   if list.len() == 0 or list.len() > rules.max_signatures {
-    refuse("malformed", "the message has {list.len()} signatures: 1 to {rules.max_signatures} are read")?
+    refuse(Malformed, "the message has {list.len()} signatures: 1 to {rules.max_signatures} are read")?
   }
   check_signed(list, text_of(tree, "payload"), keys, rules)
 }
@@ -2180,14 +2362,14 @@ private fn check_signed(list: List[Signature], body: String, keys: Keys, rules: 
     }
   }
   if good.len() == 0 {
-    refuse("signature", "none of the {list.len()} signatures fits")?
+    refuse(BadSignature, "none of the {list.len()} signatures fits")?
   }
 
   var opened = good[0]
   opened.fitting = fitting
   for o in good {
     if o.payload != opened.payload {
-      refuse("malformed", "the signatures are of different payloads (\"b64\")")?
+      refuse(Malformed, "the signatures are of different payloads (\"b64\")")?
     }
   }
   opened
@@ -2196,15 +2378,13 @@ private fn check_signed(list: List[Signature], body: String, keys: Keys, rules: 
 private fn check_one(s: Signature, body: String, keys: Keys, rules: Rules) -> Opened! {
   // "alg" counts only where the signature protects it.
   if s.head == "" {
-    refuse("algorithm", "the message has no protected header, so anyone could have changed its algorithm")?
+    refuse(UnusableAlgorithm, "the message has no protected header, so anyone could have changed its algorithm")?
   }
   let head = read_object(text_in(s.head)?)
   check_apart(head, s.others)
   check_critical(head, s.others, rules.critical, true)
   let alg = text_of(head, "alg")
-  if not ALGORITHMS.contains(alg) and alg != "Ed25519" {
-    refuse("algorithm", "the message says it's signed with {shown(alg)}, which isn't accepted")?
-  }
+  let algorithm = accepted(alg, "message")
   let named = text_of(head, "kid")
   let kid = if named != "" { named } else { text_of(s.others, "kid") }
 
@@ -2213,7 +2393,7 @@ private fn check_one(s: Signature, body: String, keys: Keys, rules: Rules) -> Op
   match rules.payload {
     some(given) -> {
       if body != "" {
-        refuse("malformed", "the message has its payload: use open")?
+        refuse(Malformed, "the message has its payload: use open")?
       }
       data = given
     }
@@ -2223,21 +2403,21 @@ private fn check_one(s: Signature, body: String, keys: Keys, rules: Rules) -> Op
   }
   let signed = if raw { "{s.head}.".to_bytes() + data } else { "{s.head}.{base64.url_encode(data)}".to_bytes() }
 
-  let fitting = keys.matching(alg, kid)
+  let fitting = keys.matching(algorithm, kid)
   if fitting.len() == 0 {
-    refuse("key", "no key is for the algorithm {shown(alg)} and the name {shown(kid)}")?
+    refuse(WrongKey, "no key is for the algorithm {shown(alg)} and the name {shown(kid)}")?
   }
-  if not signed_by_one(fitting, alg, signed, bytes_in(s.signature)?) {
-    refuse("signature", "the signature isn't right: another key signed the message, or it was changed")?
+  if not signed_by_one(fitting, algorithm, signed, bytes_in(s.signature)?) {
+    refuse(BadSignature, "the signature isn't right: another key signed the message, or it was changed")?
   }
-  Opened(data, alg, kid, text_of(head, "typ"), head, [0])
+  Opened(data, algorithm, none, kid, text_of(head, "typ"), head, [0])
 }
 
 // The same name in both headers would let one hide the other (RFC 7515, 4).
 private fn check_apart(a: jsonvalue.Value, b: jsonvalue.Value) -> ! {
   for name in b.keys() {
     if a.has(name) {
-      refuse("malformed", "the header {shown(name)} is written twice")?
+      refuse(Malformed, "the header {shown(name)} is written twice")?
     }
   }
 }
@@ -2246,7 +2426,7 @@ private fn check_apart(a: jsonvalue.Value, b: jsonvalue.Value) -> ! {
 // what the program says it looks at.
 private fn check_critical(head: jsonvalue.Value, others: jsonvalue.Value, understood: List[String], signing: Bool) -> ! {
   if others.has("crit") or others.has("b64") {
-    refuse("critical", "\"crit\" and \"b64\" must be in the protected header")?
+    refuse(UnknownCritical, "\"crit\" and \"b64\" must be in the protected header")?
   }
   var names: List[String] = []
   match head.get("crit") {
@@ -2255,7 +2435,7 @@ private fn check_critical(head: jsonvalue.Value, others: jsonvalue.Value, unders
         names.push(item.as_string() ?? "")
       }
       if names.len() == 0 {
-        refuse("critical", "\"crit\" isn't a list of names")?
+        refuse(UnknownCritical, "\"crit\" isn't a list of names")?
       }
     }
     none -> {}
@@ -2264,11 +2444,11 @@ private fn check_critical(head: jsonvalue.Value, others: jsonvalue.Value, unders
   for name in names {
     let known = signing and name == "b64" or understood.contains(name)
     if not known or not head.has(name) {
-      refuse("critical", "the message needs {shown(name)} understood (\"crit\"), and it isn't here")?
+      refuse(UnknownCritical, "the message needs {shown(name)} understood (\"crit\"), and it isn't here")?
     }
   }
   if head.has("b64") and not names.contains("b64") {
-    refuse("critical", "\"b64\" must be in \"crit\"")?
+    refuse(UnknownCritical, "\"b64\" must be in \"crit\"")?
   }
 }
 
@@ -2277,13 +2457,25 @@ private fn check_critical(head: jsonvalue.Value, others: jsonvalue.Value, unders
 // The one way payloads are encrypted here: AES-256-GCM.
 let CONTENT = "A256GCM"
 
+// How the key of an encrypted message reaches its reader.
+enum Encryption {
+  // Your secret encrypts the message itself.
+  Dir = "dir"
+
+  // A new key for each message, encrypted with your secret.
+  A256GCMKW = "A256GCMKW"
+
+  // The same, encrypted with someone's RSA key.
+  RsaOaep = "RSA-OAEP"
+}
+
 /*
   A key for encryption. `a256gcm` and `a256gcmkw` have one secret of 32
   bytes, for who encrypts and who decrypts. `rsa_oaep` has someone else's
   public key: it only encrypts, and only they can read it.
 */
 type Lock {
-  algorithm: String
+  algorithm: Encryption
   id: String = ""
 
   #[Sensitive]
@@ -2312,7 +2504,7 @@ private type Wrapped {
 
 // A new key for one message, itself encrypted; "dir" uses the secret.
 private fn wrap(lock: Lock) -> Wrapped! {
-  if lock.algorithm == "dir" {
+  if lock.algorithm == Dir {
     let empty = "".to_bytes()
     return Wrapped(lock.secret, empty, empty, empty)
   }
@@ -2321,7 +2513,7 @@ private fn wrap(lock: Lock) -> Wrapped! {
 
 private fn wrap_this(lock: Lock, content_key: Bytes) -> Wrapped! {
   let empty = "".to_bytes()
-  if lock.algorithm == "dir" {
+  if lock.algorithm == Dir {
     bad_key("a256gcm encrypts with the secret itself, so for one reader: use a256gcmkw for several")?
   }
   if not lock.is_secret() {
@@ -2334,7 +2526,7 @@ private fn wrap_this(lock: Lock, content_key: Bytes) -> Wrapped! {
 
 // The key of a message's content; none when it isn't for this lock.
 private fn unwrap(lock: Lock, encrypted: Bytes, iv: Bytes, tag: Bytes) -> Bytes? {
-  if lock.algorithm == "dir" {
+  if lock.algorithm == Dir {
     return encrypted.len() == 0 ? lock.secret : none
   }
   if encrypted.len() != 32 or iv.len() != 12 or tag.len() != 16 {
@@ -2355,16 +2547,16 @@ private type Closed {
   message itself (`dir`, `A256GCM`). Change it before four billion messages.
 */
 fn a256gcm(secret: Bytes) -> Lock! {
-  secret_lock("dir", secret)
+  secret_lock(Dir, secret)
 }
 
 // The same, with a new key for each message, encrypted with the secret
 // (`A256GCMKW`): a little longer, and good for several readers.
 fn a256gcmkw(secret: Bytes) -> Lock! {
-  secret_lock("A256GCMKW", secret)
+  secret_lock(A256GCMKW, secret)
 }
 
-private fn secret_lock(algorithm: String, secret: Bytes) -> Lock! {
+private fn secret_lock(algorithm: Encryption, secret: Bytes) -> Lock! {
   if secret.len() != 32 {
     bad_key("a secret for AES-256 has 32 bytes, and this has {secret.len()}: make one with crypto.random_bytes(32)")?
   }
@@ -2378,7 +2570,7 @@ private fn secret_lock(algorithm: String, secret: Bytes) -> Lock! {
 */
 fn rsa_oaep(pem: String) -> Lock! {
   let k = rs256(pem).public()
-  Lock(algorithm: "RSA-OAEP", public_text: k.public_text)
+  Lock(algorithm: RsaOaep, public_text: k.public_text)
 }
 
 /*
@@ -2389,7 +2581,7 @@ fn lock_jwk(text: String) -> Lock! {
   let read: RawJwk? = json.decode(text)
   let j = match read {
     some(j) -> j
-    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": "key"})
+    none -> return Invalid("jwt: that isn't a JSON Web Key", {"reason": WrongKey.text()})
   }
   if (j.use ?? "enc") != "enc" {
     bad_key("the key is for {shown(j.use ?? "")}, not for encrypting (\"use\")")?
@@ -2405,7 +2597,7 @@ fn lock_jwk(text: String) -> Lock! {
       rsa_oaep(pem)
     }
     _ -> {
-      let no: Lock! = Invalid("jwt: keys of the kind {shown(j.kty)} for {shown(j.alg ?? "")} can't encrypt here: there are A256GCM, A256GCMKW and RSA-OAEP", {"reason": "key"})
+      let no: Lock! = Invalid("jwt: keys of the kind {shown(j.kty)} for {shown(j.alg ?? "")} can't encrypt here: there are A256GCM, A256GCMKW and RSA-OAEP", {"reason": WrongKey.text()})
       no
     }
   }
@@ -2415,7 +2607,7 @@ fn lock_jwk(text: String) -> Lock! {
 // The header fields of a lock; `whole`: with "enc", which is in the shared
 // header when there are several recipients.
 private fn lock_header(lock: Lock, w: Wrapped, whole: Bool) -> List[Extra] {
-  var out = [Extra("alg", quoted(lock.algorithm))]
+  var out = [Extra("alg", quoted(lock.algorithm.text()))]
   if whole {
     out.push(Extra("enc", quoted(CONTENT)))
   }
@@ -2441,7 +2633,7 @@ private fn closed(key: Bytes, data: Bytes, aad: String) -> Closed {
 
     let opened = jwt.decrypt(text, [lock])
 
-  Every failure is Unauthorized, and "decrypt" says no more than that it
+  Every failure is Unauthorized, and CantDecrypt says no more than that it
   isn't for these locks or was changed.
 */
 fn decrypt(text: String, locks: List[Lock]) -> Opened! {
@@ -2461,14 +2653,14 @@ fn decrypt_with(text: String, locks: List[Lock], rules: Rules) -> Opened! {
   match tree.get("recipients") {
     some(several) -> {
       if tree.has("header") or tree.has("encrypted_key") {
-        refuse("malformed", "the message has both one recipient and several")?
+        refuse(Malformed, "the message has both one recipient and several")?
       }
       recipients = several.items()
     }
     none -> {}
   }
   if recipients.len() == 0 or recipients.len() > rules.max_signatures {
-    refuse("malformed", "the message has {recipients.len()} recipients: 1 to {rules.max_signatures} are read")?
+    refuse(Malformed, "the message has {recipients.len()} recipients: 1 to {rules.max_signatures} are read")?
   }
 
   let beside = text_of(tree, "aad")
@@ -2508,7 +2700,7 @@ private type Sealed {
 }
 
 private fn not_opened() -> Opened! {
-  Unauthorized("jwt: the message can't be decrypted: it's for another key, or it was changed", {"reason": "decrypt"})
+  Unauthorized("jwt: the message can't be decrypted: it's for another key, or it was changed", {"reason": CantDecrypt.text()})
 }
 
 private fn open_compact(text: String, locks: List[Lock], critical: List[String]) -> Opened! {
@@ -2517,7 +2709,7 @@ private fn open_compact(text: String, locks: List[Lock], critical: List[String])
   for _i in 0..4 {
     let dot = rest.find(".") ?? -1
     if dot < 0 {
-      refuse("malformed", "the message isn't five parts with dots between, so it isn't encrypted")?
+      refuse(Malformed, "the message isn't five parts with dots between, so it isn't encrypted")?
     }
     parts.push(rest.slice(0, dot))
     rest = rest.slice(dot + 1, rest.len())
@@ -2536,10 +2728,10 @@ private fn open_sealed(s: Sealed, others: jsonvalue.Value, encrypted: String, lo
   check_apart(head, others)
   check_critical(head, others, critical, false)
   if text_of(head, "enc") != CONTENT {
-    refuse("algorithm", "the message is encrypted with {shown(text_of(head, "enc"))}: only A256GCM is read")?
+    refuse(UnusableAlgorithm, "the message is encrypted with {shown(text_of(head, "enc"))}: only A256GCM is read")?
   }
   if head.has("zip") or others.has("zip") {
-    refuse("algorithm", "the message is compressed (\"zip\"), which gives away what's in it (RFC 8725, 3.6)")?
+    refuse(UnusableAlgorithm, "the message is compressed (\"zip\"), which gives away what's in it (RFC 8725, 3.6)")?
   }
 
   let alg = either(head, others, "alg")
@@ -2552,7 +2744,7 @@ private fn open_sealed(s: Sealed, others: jsonvalue.Value, encrypted: String, lo
   }
   for lock in locks {
     let named = lock.id == "" or kid == "" or lock.id == kid
-    if not lock.is_secret() or lock.algorithm != alg or not named {
+    if not lock.is_secret() or lock.algorithm.text() != alg or not named {
       continue
     }
     let key = unwrap(lock, bytes_in(encrypted)?, bytes_in(either(head, others, "iv"))?, bytes_in(either(head, others, "tag"))?)
@@ -2560,7 +2752,7 @@ private fn open_sealed(s: Sealed, others: jsonvalue.Value, encrypted: String, lo
       some(k) -> {
         if k.len() == 32 {
           match crypto.aes256_gcm_open(k, iv, ciphertext + tag, s.aad.to_bytes()) {
-            some(data) -> return Opened(data, alg, kid, either(head, others, "typ"), head, [0])
+            some(data) -> return Opened(data, none, lock.algorithm, kid, either(head, others, "typ"), head, [0])
             none -> {}
           }
         }
@@ -2591,7 +2783,7 @@ private fn split(token: String) -> Parts! {
   let rest = token.slice(first + 1, token.len())
   let second = rest.find(".") ?? -1
   if first < 0 or second < 0 or rest.slice(second + 1, rest.len()).contains(".") {
-    refuse("malformed", "the token isn't three parts with dots between")?
+    refuse(Malformed, "the token isn't three parts with dots between")?
   }
   let end = first + 1 + second
   Parts(token.slice(0, first), rest.slice(0, second), token.slice(end + 1, token.len()), token.slice(0, end).to_bytes())
@@ -2609,7 +2801,7 @@ private fn read_header(part: String) -> Header! {
   let read: Header? = json.decode(text_in(part)?)
   match read {
     some(h) -> h
-    none -> Unauthorized("jwt: the token's header isn't a JSON object with \"alg\"", {"reason": "malformed"})
+    none -> Unauthorized("jwt: the token's header isn't a JSON object with \"alg\"", {"reason": Malformed.text()})
   }
 }
 
@@ -2617,34 +2809,37 @@ private fn read_header(part: String) -> Header! {
 private fn bytes_in(part: String) -> Bytes! {
   match decoded(part) {
     some(b) -> b
-    none -> Unauthorized("jwt: a part isn't base64url", {"reason": "malformed"})
+    none -> Unauthorized("jwt: a part isn't base64url", {"reason": Malformed.text()})
   }
 }
 
 private fn text_in(part: String) -> String! {
   match bytes_in(part).to_string() {
     some(text) -> text
-    none -> Unauthorized("jwt: a part isn't UTF-8 text", {"reason": "malformed"})
+    none -> Unauthorized("jwt: a part isn't UTF-8 text", {"reason": Malformed.text()})
   }
 }
 
 // Whether one of the keys made the signature. A key for another algorithm
 // than the header's never counts, whoever gave it.
-private fn signed_by_one(keys: List[Key], alg: String, data: Bytes, signature: Bytes) -> Bool {
+private fn signed_by_one(keys: List[Key], algorithm: Algorithm, data: Bytes, signature: Bytes) -> Bool {
   for k in keys {
-    if same_algorithm(alg, k.algorithm) and k.verify(data, signature) {
+    if k.algorithm == algorithm and k.verify(data, signature) {
       return true
     }
   }
   false
 }
 
-// Whether `kind` is one of the types: capitals don't matter, and
-// "application/" may be left out (RFC 7515, 4.1.9).
-private fn has_type(types: List[String], kind: String) -> Bool {
+// Whether `kind` is one of the types, or one of the usual ones when there
+// are none.
+private fn has_type(types: List[TokenType], kind: String) -> Bool {
   let k = media_type(kind)
+  if types.len() == 0 {
+    return k == "jwt" or k == "" or k == "at+jwt"
+  }
   for t in types {
-    if media_type(t) == k {
+    if media_type(t.text()) == k {
       return true
     }
   }
@@ -2658,17 +2853,17 @@ private fn media_type(name: String) -> String {
 
 private fn check_size(text: String, rules: Rules) -> ! {
   if text.len() > rules.max_size {
-    refuse("too_large", "the message has {text.len()} bytes, more than {rules.max_size}")?
+    refuse(TooLarge, "the message has {text.len()} bytes, more than {rules.max_size}")?
   }
 }
 
 // A JSON object, with no name twice in it.
 private fn read_object(text: String) -> jsonvalue.Value! {
   let tree = jsonvalue.parse_with(text, jsonvalue.Options(duplicates: "error", max_depth: 32)) catch e {
-    return Unauthorized("jwt: the message isn't good JSON: {e.message}", {"reason": "malformed"})
+    return Unauthorized("jwt: the message isn't good JSON: {e.message}", {"reason": Malformed.text()})
   }
   if not tree.is_object() {
-    refuse("malformed", "the message isn't a JSON object")?
+    refuse(Malformed, "the message isn't a JSON object")?
   }
   tree
 }
