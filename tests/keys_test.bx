@@ -197,7 +197,7 @@ private fn rsa_of(bits: Int) -> String! {
   digits.push(171)
   let n = x509.write_der(0x02, (Bytes.from_list([0]) ?? hello()) + (Bytes.from_list(digits) ?? hello()))
   let e = x509.write_der(0x02, Bytes.from_list([1, 0, 1]) ?? hello())
-  x509.pem("RSA PUBLIC KEY", x509.write_der(0x30, n + e))
+  x509.pem(x509.RsaPublicKeyBlock, x509.write_der(0x30, n + e))
 }
 
 fn test_rsa_keys_of_other_sizes() -> ! {
