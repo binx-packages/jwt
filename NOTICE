@@ -3,13 +3,13 @@ Copyright 2026 Israel Pereira and the BinX contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-testdata/wycheproof.json holds test vectors of Project Wycheproof
+tests/data/wycheproof.json holds test vectors of Project Wycheproof
 (https://github.com/C2SP/wycheproof, commit
 cb2308fa39a7451e03405ef4796d62dc9924d82d, folder testvectors_v1), under the
 Apache License, Version 2.0. tools/make_testdata.py kept only what the tests
 use: the keys, the messages and the expected answers.
 
-testdata/rfc.json holds the example keys and messages of RFC 7515, 7517,
+tests/data/rfc.json holds the example keys and messages of RFC 7515, 7517,
 7520, 7638, 7797 and 8037 (https://www.rfc-editor.org), taken out by
 tools/make_testdata.py. They are Code Components under the IETF Trust's Legal
 Provisions Relating to IETF Documents (https://trustee.ietf.org/license-info),

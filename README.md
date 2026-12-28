@@ -443,7 +443,7 @@ And to know:
 `./test.sh` runs 64 tests, and every line of the package runs (100%).
 
 - The examples of RFC 7515, 7517, 7520, 7638, 7797 and 8037. The token of RFC 7519 is the first one of RFC 7515. The examples of RFC 7516 and 7518 use encryption that `std/crypto` doesn't have.
-- Project Wycheproof: 401 tests for signatures, with the private key and with the public one when there is one, 26 for keys and 9 for encryption (2 of those use only AES-GCM and are read, the others are refused). Seven answers for signatures differ from the file, and `vectors_test.bx` says why for each. Mostly the file has a mistake, or this package is stricter.
+- Project Wycheproof: 401 tests for signatures, with the private key and with the public one when there is one, 26 for keys and 9 for encryption (2 of those use only AES-GCM and are read, the others are refused). Seven answers for signatures differ from the file, and `tests/vectors_test.bx` says why for each. Mostly the file has a mistake, or this package is stricter.
 - `interop/run.sh`: tokens and messages exchanged both ways with golang-jwt and go-jose. The last run read 9,000 texts from Go, and Go read 18,928 from BinX. On 1,000 tokens with random claims, both accepted and refused the same ones.
 - 6,000 spoiled tokens, messages and key sets, random bytes as keys, and JSON nested 100,000 deep.
 

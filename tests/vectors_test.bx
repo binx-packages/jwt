@@ -11,7 +11,7 @@ import jwt
 import time
 
 private fn data(name: String) -> jsonvalue.Value! {
-  jsonvalue.parse(fs.read("testdata/{name}.json")?)
+  jsonvalue.parse(fs.read("tests/data/{name}.json")?)
 }
 
 private fn at(v: jsonvalue.Value, path: String) -> jsonvalue.Value {

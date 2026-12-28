@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes testdata/rfc.json and testdata/wycheproof.json.
+"""Makes tests/data/rfc.json and tests/data/wycheproof.json.
 
     python3 -I tools/make_testdata.py <folder>
 
@@ -15,7 +15,7 @@ import os
 import re
 import sys
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "testdata")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests/data")
 PAGE = re.compile(r"\n+[^\n]*\[Page \d+\]\n\f?\n*(RFC \d+ [^\n]*\n)?\n*")
 RESULT = {"valid": True, "invalid": False}
 

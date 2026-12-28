@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the package's tests with coverage: ./test.sh [binx test arguments]
 #
-# Every line must run (100%). The vectors in testdata are from the RFCs and
+# Every line must run (100%). The vectors in tests/data are from the RFCs and
 # Project Wycheproof (see NOTICE).
 set -eu
 cd "$(dirname "$0")"
