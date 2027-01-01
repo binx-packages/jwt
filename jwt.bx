@@ -2023,7 +2023,8 @@ type Guard {
 // The token in "Bearer ...", or the text itself when it's one word. "" for
 // another scheme, like "Basic ...".
 private fn bearer(sent: String) -> String {
-  if sent.len() > 7 and sent.slice(0, 7).lower() == "bearer " {
+  // (The space first: what a stranger sends may have a letter of several bytes there.)
+  if sent.len() > 7 and sent.byte(6) == 32 and sent.slice(0, 6).lower() == "bearer" {
     return sent.slice(7, sent.len()).trim()
   }
   sent.contains(" ") or sent.lower() == "bearer" ? "" : sent

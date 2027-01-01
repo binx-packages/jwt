@@ -84,3 +84,15 @@ fn test_the_challenge_of_a_401() -> ! {
   assert_eq(auth.challenge("Bearer x"), "Bearer error=\"invalid_token\"")
   assert_eq(auth.realm("Montreal \"shop\"").challenge("x"), "Bearer realm=\"Montreal \\\"shop\\\"\", error=\"invalid_token\"")
 }
+
+// Anybody can send this header: accents in it are a wrong token, and no crash.
+fn test_an_authorization_with_accents_is_refused() -> ! {
+  let auth = jwt.guard(jwt.hs256("a secret of more than thirty-two letters")?)
+  for sent in ["Jetoné abc", "abcdefé", "Bearer é", "Bearer" + "é", "éééé", "bearé  abc"] {
+    match auth.required(sent) {
+      ok -> panic("\"{sent}\" was let in")
+      err(Unauthorized) -> {}
+      err(e) -> panic(e.message)
+    }
+  }
+}
